@@ -11,6 +11,21 @@ mod translate;
 
 use std::path::PathBuf;
 
+/// D3D12 Agility SDK (Microsoft's redistributable D3D12Core.dll, here 1.620 in `<exe dir>\D3D12\`):
+/// Windows 10's own d3d12.dll refuses root signature flags 0xC00 (HEAP_DIRECTLY_INDEXED), and the
+/// title's passes then come out null (crash at exe+0xb5a5f8). The runtime reads these two exports
+/// of the process's exe (`build.rs` exports them).
+#[unsafe(no_mangle)]
+pub static D3D12SDKVersion: u32 = 620;
+
+#[repr(transparent)]
+pub struct SdkPath(*const u8);
+// SAFETY: points at a 'static, immutable string
+unsafe impl Sync for SdkPath {}
+
+#[unsafe(no_mangle)]
+pub static D3D12SDKPath: SdkPath = SdkPath(b".\\D3D12\\\0".as_ptr());
+
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 
