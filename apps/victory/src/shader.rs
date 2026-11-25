@@ -142,6 +142,18 @@ pub fn run(paths: Vec<PathBuf>, verbose: bool, disasm: bool) -> Result<()> {
                         let mut list = Vec::new();
                         for n in &programs {
                             *t.native_stages.entry(n.stage).or_default() += 1;
+                            // `VICTORY_FIND_CODE=<hex>,<hex>...`: the programs whose code holds
+                            // one of these byte strings (an ahead-compiled program's twin).
+                            if let Ok(spec) = std::env::var("VICTORY_FIND_CODE") {
+                                for (k, hex) in spec.split(',').enumerate() {
+                                    let needle: Vec<u8> = (0..hex.len() / 2)
+                                        .filter_map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).ok())
+                                        .collect();
+                                    if !needle.is_empty() && memchr::memmem::find(&n.code, &needle).is_some() {
+                                        println!("FOUND {k} {:?} in {}{}", n.stage, path.display(), source.label());
+                                    }
+                                }
+                            }
                             list.push(format!("{:?} {} B", n.stage, n.code.len()));
                             match gfx10::decode(&n.code) {
                                 Ok(insts) => {

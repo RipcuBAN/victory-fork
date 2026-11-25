@@ -715,6 +715,17 @@ pub(crate) extern "system" fn create_native_compute(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
+    // Off unless asked for: when this fails the title makes the same
+    // program from its DXIL container (method 0x1f0, title+0x247fe25), which
+    // translates more often than the ahead-compiled form does.
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_NATIVE_PIPELINES").is_some_and(|v| v == "1")) {
+        if !out.is_null() {
+            // SAFETY: the title's out pointer.
+            unsafe { *out = std::ptr::null() };
+        }
+        return crate::object::E_NOTIMPL;
+    }
     // SAFETY: the title passes a description (null is tolerated).
     let Some(desc) = (unsafe { desc.as_ref() }) else {
         return E_INVALIDARG;
@@ -738,7 +749,16 @@ pub(crate) extern "system" fn create_native_compute(
     let refs: Vec<(u32, &[u8])> = blobs.iter().map(|(k, v)| (*k, v.as_slice())).collect();
     let rts0 = crate::root::rts0(desc.root);
     let container = victory_shader::native::fspx_container(&refs, rts0.as_deref());
-    hand_out(vec![shader("compute", &container)], None, iid, out)
+    let shader = shader("compute", &container);
+    // `VICTORY_NATIVE_DUMP=<dir>`: each container once, for `victory translate`.
+    if let Some(dir) = std::env::var_os("VICTORY_NATIVE_DUMP") {
+        let path = std::path::Path::new(&dir).join(format!("218_{}.cdxil", shader.hash));
+        if !path.exists() {
+            let _ = std::fs::create_dir_all(&dir);
+            let _ = std::fs::write(path, &container);
+        }
+    }
+    hand_out(vec![shader], None, iid, out)
 }
 
 /// A pipeline described as a stream: its size and the subobjects, each a
