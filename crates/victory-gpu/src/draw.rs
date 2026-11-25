@@ -1468,12 +1468,24 @@ impl State {
         dword: u32,
         memory: Option<&crate::memory::Ready>,
     ) -> u32 {
-        use victory_shader::emit::{USER_DISPATCH_SPREAD, USER_MEMORY_BASE, USER_VIEW_ADDRESS, USER_VIEW_BIAS};
+        use victory_shader::emit::{USER_DISPATCH_SPREAD, USER_MEMORY_BASE, USER_TABLE_HEAP, USER_VIEW_ADDRESS, USER_VIEW_BIAS};
         if kind == USER_DISPATCH_SPREAD {
             return self.dispatch_spread[usize::from(dword != 0)];
         }
         if kind == USER_MEMORY_BASE {
             return memory.map_or(0, |m| m.base);
+        }
+        if kind == USER_TABLE_HEAP || kind == USER_TABLE_HEAP + 1 {
+            // A table's heap, or (the program indexes the whole heap, SM 6.6)
+            // the view heap bound.
+            let start = match self.roots_ref(compute).get(usize::from(slot)) {
+                Some(&Root::Table(table)) => self.heap_of(table).map_or(0, |h| h.start),
+                _ => match self.heaps[0] {
+                    0 => 0,
+                    h => crate::descriptor::heap(h as This).start,
+                },
+            };
+            return if kind == USER_TABLE_HEAP { start as u32 } else { (start >> 32) as u32 };
         }
         if kind == USER_VIEW_BIAS {
             // The view begins on 16 bytes of the copy the address finds

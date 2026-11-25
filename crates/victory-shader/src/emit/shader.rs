@@ -78,6 +78,13 @@ pub const USER_VIEW_BIAS: u32 = 0x103;
 /// upstream VIctory pull request #2312, Xvania7; run 319 measured indirect
 /// compute records asking 115,200 groups, clamped to 65,535 before.)
 pub const USER_DISPATCH_SPREAD: u32 = 0x104;
+/// `RootType::Other` code of a user-data dword the host computes: the low
+/// 32 bits of the title address of the descriptor heap that holds the table
+/// of root parameter `slot`; [`USER_TABLE_HEAP`] + 1: its bits from 32 up.
+/// A table's own user-data dword is its byte offset in that heap, so the
+/// sum is where its descriptors are in title memory (console code that
+/// picks a descriptor by a computed index and reads its words as data).
+pub const USER_TABLE_HEAP: u32 = 0x105;
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {

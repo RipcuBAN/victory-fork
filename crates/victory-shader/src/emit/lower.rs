@@ -2355,6 +2355,15 @@ impl<'a> Lower<'a> {
             .any(|i| self.exports.get(&(b, i)).is_some_and(|e| e.done))
     }
 
+    /// Whether the program is primitive-ordered (POPS): it reads
+    /// `src_pops_exiting_wave_id`.
+    fn pops(&self) -> bool {
+        self.x.p.blocks.iter().flat_map(|b| &b.insts).any(|i| {
+            let Fields::Sop { src, .. } = &i.fields else { return false };
+            src.iter().any(|o| matches!(o, Operand::Const(239)))
+        })
+    }
+
     /// Values of the program's input registers.
     fn inputs(&mut self) -> Result<(), Stop> {
         let io_inputs: HashMap<Value, Input> = self.x.io.inputs.iter().copied().collect();
@@ -2380,6 +2389,14 @@ impl<'a> Lower<'a> {
                     // paths only seem to allow it before any save: the lane of a VGPR
                     // nobody wrote, and VGPRs nobody set read as zero.
                     None if n >= crate::ir::PARKED => Val::I32(self.s.m.i32(0)),
+                    // A primitive-ordered pixel program (POPS: it reads
+                    // `src_pops_exiting_wave_id`) gets its collision word
+                    // here: bit 31 set says no earlier wave overlaps, so its
+                    // ordered wait is skipped.
+                    // shortcut: overlapping pixels are then not ordered on the
+                    // host (the title's ped cut-out tint); a rasterizer-ordered
+                    // view would order them.
+                    None if self.pops() => Val::I32(self.s.m.i32(0x8000_0000)),
                     None => Val::Missing("a hardware SGPR input"),
                 },
                 Reg::Scc => Val::Missing("SCC on entry"),
@@ -3141,9 +3158,26 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
+    /// `s_load_dword*` of descriptors from the table of root parameter
+    /// `slot`, read as the words title memory holds: the heap's title address
+    /// (`USER_TABLE_HEAP`) plus the table's offset in it, which the base SGPR
+    /// holds, then the instruction's offsets.
+    fn table_smem(&mut self, inst: &Inst, slot: u8) -> Result<(), Why> {
+        use super::shader::USER_TABLE_HEAP;
+        let heap_lo = self.host_word(RootType::Other(USER_TABLE_HEAP), slot, 0);
+        let heap_hi = self.host_word(RootType::Other(USER_TABLE_HEAP + 1), slot, 0);
+        self.memory_smem_from(inst, Some((heap_lo, heap_hi)))
+    }
+
     /// `s_load_dword*` from title memory by address (`resource::MEMORY`):
     /// the SGPR pair plus the instruction's offsets.
     fn memory_smem(&mut self, inst: &Inst) -> Result<(), Why> {
+        self.memory_smem_from(inst, None)
+    }
+
+    /// [`Self::memory_smem`]; with `heap`, the base SGPR's low dword is an
+    /// offset from that address instead of an address's low half.
+    fn memory_smem_from(&mut self, inst: &Inst, heap: Option<(V, V)>) -> Result<(), Why> {
         let Fields::Smem {
             data: Some(Operand::Scalar { code, .. }),
             base: Operand::Scalar { code: base, .. },
@@ -3166,9 +3200,18 @@ impl<'a> Lower<'a> {
             let v = inst.read(Reg::S(base + k)).ok_or("an address not in SGPRs")?;
             l.i32_of(v)
         };
-        let (mut lo, mut hi) = (word(self, 0)?, word(self, 1)?);
         let c = self.cur;
         let (i32t, res) = (self.s.t.i32, self.s.t.res_ret);
+        let (mut lo, mut hi) = match heap {
+            Some((heap_lo, heap_hi)) => {
+                let off = word(self, 0)?;
+                let sum = self.s.m.bin(c, Bin::Add, heap_lo, off);
+                let carry = self.s.m.cmp(c, pred::IULT, sum, heap_lo);
+                let carry = self.s.m.cast(c, Cast::ZExt, carry, i32t);
+                (sum, self.s.m.bin(c, Bin::Add, heap_hi, carry))
+            }
+            None => (word(self, 0)?, word(self, 1)?),
+        };
         if !matches!(soffset, Operand::Scalar { code: NULL, .. }) {
             // An offset register counts up from the address.
             let so = self.operand(inst, &soffset)?;
@@ -3276,6 +3319,9 @@ impl<'a> Lower<'a> {
                 let v = inst.read(Reg::V(reg)).ok_or("an unread operand")?;
                 self.i32_of(v)
             }
+            // `src_pops_exiting_wave_id`: read on the ordered wait's path,
+            // which a POPS program skips (see `inputs`).
+            Operand::Const(239) => Ok(self.s.m.i32(0)),
             // `src_scc`: SCC as 0 or 1 (the IR reads it as SCC).
             Operand::Const(253) => {
                 let bit = self.scc_in(inst)?;
@@ -5937,6 +5983,18 @@ impl<'a> Lower<'a> {
                 }
                 return Ok(());
             }
+            // A descriptor picked from a table by a computed index whose
+            // words the code reads as data (the shadow rays' walk takes a
+            // structure's address out of one): its words from title memory,
+            // where the table's heap holds them.
+            if let Some(a) = address
+                && let Some(rp) = self.x.native.layout.get(a.param).copied()
+                && matches!(rp.root, RootType::Table | RootType::ResourceHeap)
+                && inst.name().starts_with("s_load_dword")
+            {
+                let slot = if rp.root == RootType::Table { rp.slot } else { u8::MAX };
+                return self.table_smem(inst, slot);
+            }
             if std::env::var_os("VICTORY_DESC_WHY").is_some() {
                 eprintln!(
                     "DESC-WHY {:#x} {} scalar={:?} lane_copied={}",
@@ -6535,6 +6593,18 @@ impl<'a> Lower<'a> {
                     _ => Err("a typed root view"),
                 }
             }
+            // Immediate samplers picked by control flow (wrap or clamp by a
+            // uniform branch: `PS_TexturedDeferred` and kin): a DXIL handle
+            // cannot be a phi, so the first stands for all.
+            // shortcut: the others' addressing differs at texture edges only
+            // (seen: 0x92 against 0 in dword 0); pick per branch if it shows.
+            Source::Phi { .. }
+                if sampler
+                    && src.leaves().iter().all(|l| matches!(l, Source::Constant(_))) =>
+            {
+                let first = src.leaves()[0].clone();
+                self.handle(site, &first, sampler, props)
+            }
             Source::Phi { block, args } => {
                 let _ = site;
                 let phi = self.descriptor_phi(*block, args, sampler, 8)?;
@@ -6598,6 +6668,12 @@ impl<'a> Lower<'a> {
                 }
                 Source::Phi { block: inner, args: inner_args } if depth > 0 => {
                     self.descriptor_phi(*inner, inner_args, sampler, depth - 1)?
+                }
+                Source::Phi { .. } => return Err("a descriptor chosen by control flow, joins deep"),
+                Source::Constant(_) => return Err("a descriptor chosen by control flow, one fixed"),
+                Source::Built { .. } => return Err("a descriptor chosen by control flow, one built"),
+                Source::Select { .. } | Source::Lanes { .. } | Source::LanePhi { .. } => {
+                    return Err("a descriptor chosen by control flow, one chosen again");
                 }
                 _ => return Err(WHY),
             };
