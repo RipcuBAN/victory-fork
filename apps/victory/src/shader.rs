@@ -101,6 +101,36 @@ pub fn run(paths: Vec<PathBuf>, verbose: bool, disasm: bool) -> Result<()> {
                 };
                 found_here += 1;
                 t.containers += 1;
+                // Ahead-compiled (`ACCC`, FSPX): its sections, and the code listed.
+                if let Some(accc) = container.part(FourCC(*b"ACCC")) {
+                    match victory_shader::fspx_sections(accc.data) {
+                        Ok(sections) => {
+                            if verbose {
+                                println!("{}{}: ACCC", path.display(), source.label());
+                            }
+                            for (kind, blob) in sections {
+                                if verbose {
+                                    let words: Vec<String> = blob
+                                        .as_chunks::<4>()
+                                        .0
+                                        .iter()
+                                        .take(if kind == 6 { 0 } else { 96 })
+                                        .map(|w| format!("{:08x}", u32::from_le_bytes(*w)))
+                                        .collect();
+                                    println!("    section {kind} {} B: {}", blob.len(), words.join(" "));
+                                }
+                                if kind == 6 && disasm {
+                                    if let Ok(insts) = gfx10::decode(blob) {
+                                        for i in &insts {
+                                            println!("{}", format_instruction(i, false));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Err(e) => eprintln!("{}: {e}", path.display()),
+                    }
+                }
                 let dxil = container.part(FourCC::DXIL);
                 t.with_dxil_part += usize::from(dxil.is_some());
                 let program = dxil.and_then(|p| DxilProgram::parse(p.data).ok());

@@ -1171,6 +1171,9 @@ impl<'a> Tracer<'a> {
         if let Some(source) = self.loaded(words) {
             return Ok(source);
         }
+        if let Some(source) = self.unraw(words).and_then(|w| self.loaded(&w)) {
+            return Ok(source);
+        }
         if let [lo, hi, Term::Const(w2), Term::Const(w3)] = *words {
             let (mut hi, mut bits) = (hi, 0);
             while let Term::Value(v) = hi
@@ -2067,6 +2070,33 @@ impl<'a> Tracer<'a> {
     }
 
     /// Consecutive dwords of one scalar load.
+    /// The loaded words of a buffer descriptor the code made a raw one
+    /// (as ahead-compiled FidelityFX programs do before byte-offset
+    /// accesses): stride cleared (`dword1 & 0xc000ffff`), the record count
+    /// times the stride (`s_mul_i32` with `max(stride, 1)`), raw bounds
+    /// checks (`dword3 & 0xcfffffff | 0x30000000`). The same memory, which
+    /// the host's view covers; the access's own offsets do the addressing.
+    fn unraw(&self, words: &[Term]) -> Option<Vec<Term>> {
+        let [w0, Term::Value(w1), Term::Value(w2), Term::Value(w3)] = *words else {
+            return None;
+        };
+        let masked = |v: Value, mask: u32| match self.sop2(v, &["s_and_b32"])?.1 {
+            [Term::Value(x), Term::Const(m)] | [Term::Const(m), Term::Value(x)] if m == mask => Some(x),
+            _ => None,
+        };
+        let d1 = masked(w1, 0xC000_FFFF)?;
+        let d3 = match self.sop2(w3, &["s_or_b32"])?.1 {
+            [Term::Value(x), Term::Const(0x3000_0000)] | [Term::Const(0x3000_0000), Term::Value(x)] => masked(x, 0xCFFF_FFFF)?,
+            _ => return None,
+        };
+        let [a, b] = self.sop2(w2, &["s_mul_i32"])?.1;
+        // The record count is the factor the descriptor's load wrote.
+        [a, b].into_iter().find_map(|d2| {
+            let w = vec![w0, Term::Value(d1), d2, Term::Value(d3)];
+            self.loaded(&w).map(|_| w)
+        })
+    }
+
     fn loaded(&self, words: &[Term]) -> Option<Source> {
         let Term::Value(v0) = words[0] else {
             return None;
@@ -2331,6 +2361,7 @@ fn copy_source(inst: &Inst, k: usize) -> Option<Moved> {
     if inst.name() == "s_movk_i32" {
         return Some(Moved::Const(i32::from((*imm)? as i16) as u32));
     }
+    let all = src;
     let src = src.first()?;
     match (inst.name(), *src) {
         ("s_mov_b32" | "s_mov_b64", Operand::Scalar { code, .. }) if code != NULL => {
@@ -2343,6 +2374,21 @@ fn copy_source(inst: &Inst, k: usize) -> Option<Moved> {
         // that has no inline form; fold more if descriptors need it.
         ("s_brev_b32", Operand::Const(c)) => inline(c).map(|x| Moved::Const(x.reverse_bits())),
         ("s_not_b32", Operand::Const(c)) => inline(c).map(|x| Moved::Const(!x)),
+        // A sampler's dword 1 in ahead-compiled programs: `s_bfm_b32 2, 22`.
+        ("s_bfm_b32", Operand::Const(w)) => {
+            let off = match *all.get(1)? {
+                Operand::Const(o) => inline(o)?,
+                Operand::Literal(o) => o,
+                _ => return None,
+            };
+            let w = inline(w)? & 31;
+            Some(Moved::Const(((1u32 << w) - 1) << (off & 31)))
+        }
+        // A literal is zero- or sign-extended to 64 bits: the same high
+        // dword unless its top bit is set.
+        ("s_mov_b64", Operand::Literal(x)) if x >> 31 == 0 => {
+            Some(Moved::Const(if k == 0 { x } else { 0 }))
+        }
         // 64-bit inline integers are sign-extended.
         ("s_mov_b64", Operand::Const(c @ 128..=208)) => {
             let low = inline(c)?;

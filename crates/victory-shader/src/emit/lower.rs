@@ -7827,6 +7827,31 @@ impl<'a> Lower<'a> {
                 };
                 int(self, r)
             }
+            "v_dot4c_i32_i8" | "v_dot4_i32_i8" | "v_dot4_u32_u8" => {
+                // The accumulator (`D`, or the third source) plus the dot
+                // product of the sources' four bytes (FidelityFX programs).
+                // shortcut: VOP3P clamp is ignored (saturation never seen set).
+                let (a, b) = (self.src(inst, 0)?, self.src(inst, 1)?);
+                let mut r = if name == "v_dot4c_i32_i8" {
+                    let Some(Operand::Vector { reg, .. }) = v.dst else {
+                        return Err("an accumulator");
+                    };
+                    let acc = inst.read(Reg::V(reg)).ok_or("an accumulator")?;
+                    self.i32_of(acc)?
+                } else {
+                    self.src(inst, 2)?
+                };
+                let signed = name != "v_dot4_u32_u8";
+                for byte in 0..4 {
+                    let (off, w) = (self.s.m.i32(byte * 8), self.s.m.i32(8));
+                    let x = self.bfe(a, off, w, signed);
+                    let (off, w) = (self.s.m.i32(byte * 8), self.s.m.i32(8));
+                    let y = self.bfe(b, off, w, signed);
+                    let p = self.s.m.bin(c, Bin::Mul, x, y);
+                    r = self.s.m.bin(c, Bin::Add, r, p);
+                }
+                int(self, r)
+            }
             _ => {
                 let r = self.integer(inst, name)?;
                 int(self, r)

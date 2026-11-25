@@ -195,6 +195,20 @@ pub(crate) extern "system" fn create(
     object::hand_out(ROOT_SIGNATURE, root, iid, &ROOT_SIGNATURE_IIDS, out)
 }
 
+/// The `RTS0` data of one of our root signatures (its blob is a container
+/// of one, or the data itself).
+pub(crate) fn rts0(this: This) -> Option<Vec<u8>> {
+    if this.is_null() {
+        return None;
+    }
+    // SAFETY: the title passes one of our root signatures.
+    let blob = unsafe { &(*this.cast::<RootSignature>()).blob };
+    match victory_shader::Container::parse(blob) {
+        Ok(c) => c.part(victory_shader::FourCC::RTS0).map(|p| p.data.to_vec()),
+        Err(_) => Some(blob.clone()),
+    }
+}
+
 extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
     let found = object::is(iid, &ROOT_SIGNATURE_IIDS).then_some(this);
     object::answer(ROOT_SIGNATURE, iid, found, out)

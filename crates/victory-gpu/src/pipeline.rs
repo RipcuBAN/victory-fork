@@ -180,14 +180,12 @@ impl Shader {
 
 #[cfg(windows)]
 fn translate(container: &[u8]) -> Result<Translated, String> {
-    use victory_shader::{Container, FourCC, HwStage};
+    use victory_shader::{Container, HwStage};
     // The translation depends on it (a view index past a capped heap).
     crate::descriptor::host::probe_view_limit();
     let c = Container::parse(container).map_err(|e| e.to_string())?;
-    let programs = match c.part(FourCC::DXIL) {
-        Some(part) => victory_shader::native_programs(part.data).map_err(|e| e.to_string())?,
-        None => Vec::new(),
-    };
+    // (none for a container of neither kind: the translator reports it)
+    let programs = victory_shader::native::container_programs(&c).unwrap_or_default();
     let host = crate::shader_cache::host_shader(container)?;
     let stores = programs.is_empty() || programs.iter().any(stores);
     let used = programs
@@ -242,7 +240,7 @@ static BUILDER: Mutex<Builder> = Mutex::new(Builder {
 /// Whether `shaders` are a pipeline of the structure builder.
 #[cfg(windows)]
 fn of_builder(shaders: &[Arc<Shader>]) -> bool {
-    use victory_shader::{Container, FourCC};
+    use victory_shader::Container;
     let [shader] = shaders else { return false };
     if shader.stage != "compute" {
         return false;
@@ -250,9 +248,8 @@ fn of_builder(shaders: &[Arc<Shader>]) -> bool {
     let Ok(c) = Container::parse(&shader.container) else {
         return false;
     };
-    c.part(FourCC::DXIL)
-        .and_then(|part| victory_shader::native_programs(part.data).ok())
-        .is_some_and(|programs| programs.iter().any(victory_shader::spill::is_spilled))
+    victory_shader::native::container_programs(&c)
+        .is_ok_and(|programs| programs.iter().any(victory_shader::spill::is_spilled))
 }
 
 /// `VICTORY_BVH_QUARANTINE=1`: what the structure builder's stages store
@@ -283,13 +280,12 @@ impl Shader {
 /// ray-tracing structure.
 #[cfg(windows)]
 fn container_walks(container: &[u8]) -> bool {
-    use victory_shader::{Container, FourCC};
+    use victory_shader::Container;
     let Ok(c) = Container::parse(container) else {
         return false;
     };
-    c.part(FourCC::DXIL)
-        .and_then(|part| victory_shader::native_programs(part.data).ok())
-        .is_some_and(|programs| programs.iter().any(|p| code_walks(&p.code)))
+    victory_shader::native::container_programs(&c)
+        .is_ok_and(|programs| programs.iter().any(|p| code_walks(&p.code)))
 }
 
 /// Whether native code has a ray-tracing node test.
@@ -693,6 +689,56 @@ pub(crate) extern "system" fn create_compute_x(
     out: *mut This,
 ) -> HRESULT {
     create_compute(this, desc, iid, out)
+}
+
+/// What device method 0x218 is given: a root signature, then the FSPX
+/// sections of an ahead-compiled compute program one by one, each an
+/// address and a size (seen: register words 0x1c bytes, hash 0x14, code in
+/// GPU memory, metadata; `native::fspx_program` reads them).
+#[repr(C)]
+pub(crate) struct NativeComputeHead {
+    root: This,
+    regs: Bytecode,
+    hash: Bytecode,
+    code: Bytecode,
+    meta: Bytecode,
+}
+
+/// Device method 0x218 `(this, description, iid, out)`: a compute pipeline
+/// of an ahead-compiled program. Its sections and the root signature's
+/// `RTS0` go into a container of the kind libraries carry (an `ACCC` part),
+/// which is then a compute pipeline like any other.
+#[cfg(windows)]
+pub(crate) extern "system" fn create_native_compute(
+    _: This,
+    desc: *const NativeComputeHead,
+    iid: *const Iid,
+    out: *mut This,
+) -> HRESULT {
+    // SAFETY: the title passes a description (null is tolerated).
+    let Some(desc) = (unsafe { desc.as_ref() }) else {
+        return E_INVALIDARG;
+    };
+    let read = |b: &Bytecode| -> Option<Vec<u8>> {
+        if b.code.is_null() || b.size == 0 || b.size > 1 << 20 {
+            return None;
+        }
+        let mut bytes = vec![0u8; b.size];
+        crate::host::read_into(b.code, &mut bytes).then_some(bytes)
+    };
+    let sections = [(0, &desc.regs), (1, &desc.hash), (6, &desc.code), (7, &desc.meta)];
+    let Some(blobs) = sections.iter().map(|(k, b)| read(b).map(|v| (*k, v))).collect::<Option<Vec<_>>>() else {
+        tracing::warn!("an ahead-compiled compute pipeline whose sections cannot be read: the title goes without it");
+        if !out.is_null() {
+            // SAFETY: the title's out pointer.
+            unsafe { *out = std::ptr::null() };
+        }
+        return E_INVALIDARG;
+    };
+    let refs: Vec<(u32, &[u8])> = blobs.iter().map(|(k, v)| (*k, v.as_slice())).collect();
+    let rts0 = crate::root::rts0(desc.root);
+    let container = victory_shader::native::fspx_container(&refs, rts0.as_deref());
+    hand_out(vec![shader("compute", &container)], None, iid, out)
 }
 
 /// A pipeline described as a stream: its size and the subobjects, each a

@@ -711,10 +711,306 @@ fn le32(entry: &[u8], at: usize) -> u32 {
     u32::from_le_bytes(entry[at..at + 4].try_into().unwrap())
 }
 
+/// The sections of an `FSPX` blob: what an `ACCC` part holds (shaders the
+/// console compiled ahead for a library, e.g. the AMD upscaler's), and the
+/// same sections a title hands device methods 0x1c8 and 0x218 one by one.
+///
+/// ```text
+/// +0x00 "FSPX" u32 version (1), u32 section count, u32 total size
+/// +0x10 per section, 16 B: u32 kind, u32 offset, u32 size, u32 0
+/// kind 0  0x1c B   kind 1  0x14 B (hash)   kind 6  GFX10 code
+/// kind 7  metadata (user-data records, see `fspx_program`)
+/// ```
+pub fn fspx_sections(data: &[u8]) -> Result<Vec<(u32, &[u8])>, ShaderError> {
+    if data.get(0..4) != Some(b"FSPX") {
+        return Err(Malformed("ACCC part lacks FSPX magic"));
+    }
+    if u32_at(data, 4)? != 1 {
+        return Err(Malformed("unknown FSPX version"));
+    }
+    let count = u32_at(data, 8)? as usize;
+    if count > MAX_XDAT_ENTRIES {
+        return Err(Malformed("implausible FSPX section count"));
+    }
+    (0..count)
+        .map(|i| {
+            let at = 0x10 + 16 * i;
+            let kind = u32_at(data, at)?;
+            let blob = bytes(data, u32_at(data, at + 4)?.into(), u32_at(data, at + 8)?.into())
+                .ok_or(Malformed("FSPX section out of bounds"))?;
+            Ok((kind, blob))
+        })
+        .collect()
+}
+
+/// The native programs of a console container: its `DXIL` part's
+/// ([`native_programs`]), else the one of its `ACCC` part ([`fspx_program`]).
+pub fn container_programs(c: &crate::Container) -> Result<Vec<NativeProgram>, ShaderError> {
+    match (c.part(crate::FourCC::DXIL), c.part(crate::FourCC(*b"ACCC"))) {
+        (Some(dxil), _) => native_programs(dxil.data),
+        (None, Some(accc)) => Ok(vec![fspx_program(
+            &fspx_sections(accc.data)?,
+            c.part(crate::FourCC::RTS0).map(|p| p.data),
+        )?]),
+        (None, None) => Err(Malformed("no DXIL part")),
+    }
+}
+
+/// A console container holding FSPX `sections` as its `ACCC` part, and
+/// `rts0` (a root signature's `RTS0` part data) as its `RTS0` part: what
+/// device methods 0x1c8 and 0x218 get in pieces, in the form the
+/// translator takes ([`container_programs`]).
+pub fn fspx_container(sections: &[(u32, &[u8])], rts0: Option<&[u8]>) -> Vec<u8> {
+    let pad16 = |v: &mut Vec<u8>| v.resize(v.len().next_multiple_of(16), 0);
+    let header = 0x10 + 16 * sections.len();
+    let start = header.next_multiple_of(0x100);
+    let mut body = Vec::new();
+    let mut fspx = Vec::with_capacity(start);
+    fspx.extend_from_slice(b"FSPX");
+    let mut entries = Vec::new();
+    for &(kind, blob) in sections {
+        for w in [kind, (start + body.len()) as u32, blob.len() as u32, 0] {
+            entries.extend_from_slice(&w.to_le_bytes());
+        }
+        body.extend_from_slice(blob);
+        pad16(&mut body);
+    }
+    for w in [1, sections.len() as u32, (start + body.len()) as u32] {
+        fspx.extend_from_slice(&w.to_le_bytes());
+    }
+    fspx.extend_from_slice(&entries);
+    fspx.resize(start, 0);
+    fspx.extend_from_slice(&body);
+    let mut parts: Vec<(&[u8; 4], &[u8])> = vec![(b"ACCC", &fspx)];
+    if let Some(r) = rts0 {
+        parts.push((b"RTS0", r));
+    }
+    let head = 0x20 + 4 * parts.len();
+    let mut out = Vec::new();
+    out.extend_from_slice(b"DXBC");
+    out.resize(0x14, 0);
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes()); // total, below
+    out.extend_from_slice(&(parts.len() as u32).to_le_bytes());
+    let mut at = head;
+    for (_, data) in &parts {
+        out.extend_from_slice(&(at as u32).to_le_bytes());
+        at += 8 + data.len();
+    }
+    for (fourcc, data) in &parts {
+        out.extend_from_slice(*fourcc);
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out.extend_from_slice(data);
+    }
+    let total = out.len() as u32;
+    out[0x18..0x1c].copy_from_slice(&total.to_le_bytes());
+    out
+}
+
+/// The compute program of FSPX sections ([`fspx_sections`]).
+///
+/// ```text
+/// kind 0  +0x0c u16 threads x, u16 y, +0x10 u16 z, +0x14 COMPUTE_PGM_RSRC1,
+///         +0x18 COMPUTE_PGM_RSRC2 (the same words in every program up to
+///         +0x0c: no wave size among them)
+/// kind 7  +0x00 u32 0x403, ..., then 32-byte records: u32 tag, 28 B
+///         tag 0x41  a used resource, the 20 bytes of an FSSM `used` entry
+///         tag 0x42  a resource access at a code offset (not needed here)
+///         tag 0x43  the program hash
+/// ```
+///
+/// There is no layout table: one is derived from the used resources, one
+/// root parameter per (root type, user-data dword, slot), Tables taking one
+/// user SGPR, root descriptors two, constants up to the next parameter (or
+/// the last user SGPR); immediate samplers are left out, the code builds
+/// those. The wave size is the code's: 64 when it moves `exec` or `vcc` as
+/// 64-bit values (FidelityFX programs do), else 32.
+pub fn fspx_program(
+    sections: &[(u32, &[u8])],
+    rts0: Option<&[u8]>,
+) -> Result<NativeProgram, ShaderError> {
+    let section = |kind: u32| {
+        sections
+            .iter()
+            .find(|s| s.0 == kind)
+            .map(|s| s.1)
+            .ok_or(Malformed("FSPX section missing"))
+    };
+    let regs = section(0)?;
+    let code = section(6)?;
+    let meta = section(7)?;
+    let rsrc1 = u32_at(regs, 0x14)?;
+    let rsrc2 = u32_at(regs, 0x18)?;
+    let size = u32_at(regs, 0x0c)?;
+    let threads = [size & 0xFFFF, size >> 16, u32_at(regs, 0x10)? & 0xFFFF];
+    if threads.iter().any(|&t| t == 0 || t > 1024) {
+        return Err(Malformed("implausible FSPX thread-group size"));
+    }
+    if u32_at(meta, 0)? != 0x403 {
+        return Err(Malformed("unknown FSPX metadata version"));
+    }
+    let mut used = Vec::new();
+    for record in meta.get(0x18..).unwrap_or_default().as_chunks::<32>().0 {
+        if le32(record, 0) != 0x41 {
+            continue;
+        }
+        let e = &record[4..24];
+        used.push(UsedResource {
+            kind: match e[0] {
+                0 => ResourceType::Srv,
+                1 => ResourceType::Sampler,
+                2 => ResourceType::Cbv,
+                3 => ResourceType::Uav,
+                n => ResourceType::Other(n),
+            },
+            root: RootType::from_raw(e[1].into()),
+            table_offset_dwords: le32(e, 4),
+            lower_bound: le32(e, 8),
+            stride: le32(e, 12),
+            dwords: e[16],
+            user_data: e[17],
+            slot: e[18],
+        });
+    }
+    let user_sgprs = (rsrc2 >> 1 & 0x1F) as u8;
+    let mut params: Vec<(RootType, u8, u8)> = used
+        .iter()
+        .filter(|u| u.root != RootType::ImmediateSampler)
+        .map(|u| (u.root, u.user_data, u.slot))
+        .collect();
+    params.sort_by_key(|p| (p.1, p.2));
+    params.dedup();
+    let derived: Vec<RootParam> = params
+        .iter()
+        .enumerate()
+        .map(|(i, &(root, user_data, slot))| {
+            let room = params
+                .get(i + 1)
+                .map_or(user_sgprs, |next| next.1)
+                .saturating_sub(user_data)
+                .max(1);
+            let sgprs = match root {
+                RootType::Table | RootType::ResourceHeap | RootType::SamplerHeap => 1,
+                RootType::Descriptor => 2,
+                _ => room,
+            };
+            RootParam {
+                root,
+                table_offset_dwords: 0,
+                sgprs: sgprs.into(),
+                base_register: 0,
+                user_data,
+                slot,
+            }
+        })
+        .collect();
+    // The root signature's parameters packed from user SGPR 4 on, as the
+    // used resources confirm; else the layout derived from them alone.
+    let packed = rts0.and_then(|r| packed_layout(r, user_sgprs));
+    let agrees = |l: &[RootParam]| {
+        used.iter().filter(|u| u.root != RootType::ImmediateSampler).all(|u| {
+            l.iter().any(|p| p.slot == u.slot && p.user_data == u.user_data && p.root == u.root)
+        })
+    };
+    let layout = match packed {
+        Some(l) if agrees(&l) => l,
+        _ => derived,
+    };
+    let wave64 = code_is_wave64(code);
+    let granule = if wave64 { 4 } else { 8 };
+    let vgprs = ((rsrc1 & 0x3F) as u16 + 1) * granule;
+    Ok(NativeProgram {
+        stage: HwStage::Cs,
+        wave64,
+        vgprs: vgprs.min(256),
+        layout,
+        used,
+        io: StageIo::Cs(ComputeIo { rsrc2, threads }),
+        code: code.to_vec(),
+    })
+}
+
+/// The parameters of a serialized root signature (`RTS0`, version 1.0 or
+/// 1.1) in the user SGPRs of an ahead-compiled program: in order from
+/// SGPR 4 (s0-s3 are the system's), a table one SGPR, a root view two,
+/// constants one each. `None` when they do not fit the program's user SGPRs.
+/// shortcut: parameters that do not fit (spilled to memory) are not
+/// placed; such a program falls back to the used resources' layout.
+fn packed_layout(rts0: &[u8], user_sgprs: u8) -> Option<Vec<RootParam>> {
+    let count = u32_at(rts0, 4).ok()? as usize;
+    let params = u32_at(rts0, 8).ok()? as usize;
+    if count > 64 {
+        return None;
+    }
+    let mut next = 4u32;
+    let mut out = Vec::new();
+    for i in 0..count {
+        let at = params + 12 * i;
+        let kind = u32_at(rts0, at).ok()?;
+        let body = u32_at(rts0, at + 8).ok()? as usize;
+        let (root, sgprs, register) = match kind {
+            0 => (RootType::Table, 1, 0),
+            1 => (RootType::Constants, u32_at(rts0, body + 8).ok()?, u32_at(rts0, body).ok()?),
+            2..=4 => (RootType::Descriptor, 2, u32_at(rts0, body).ok()?),
+            _ => return None,
+        };
+        out.push(RootParam {
+            root,
+            table_offset_dwords: 0,
+            sgprs,
+            base_register: register,
+            user_data: u8::try_from(next).ok()?,
+            slot: u8::try_from(i).ok()?,
+        });
+        next += sgprs;
+    }
+    (next <= u32::from(user_sgprs)).then_some(out)
+}
+
+/// Whether code moves `exec` or `vcc` as 64-bit values (wave64), which a
+/// wave32 program never does.
+fn code_is_wave64(code: &[u8]) -> bool {
+    let Ok(insts) = crate::gfx10::decode(code) else {
+        return false;
+    };
+    let (mut wide, mut narrow) = (0, 0);
+    for i in &insts {
+        let Some(name) = i.name() else { continue };
+        let text = i.text(true);
+        if !(text.contains("exec") || text.contains("vcc")) {
+            continue;
+        }
+        if name.ends_with("_b64") {
+            wide += 1;
+        } else if name.ends_with("_b32") && (text.contains("exec_lo") || text.contains("vcc_lo")) {
+            narrow += 1;
+        }
+    }
+    wide > narrow
+}
+
 /// `data[offset..offset + len]` with untrusted 64-bit bounds.
 fn bytes(data: &[u8], offset: u64, len: u64) -> Option<&[u8]> {
     let start = usize::try_from(offset).ok()?;
     data.get(start..start.checked_add(usize::try_from(len).ok()?)?)
+}
+
+#[cfg(test)]
+mod fspx_tests {
+    use super::*;
+
+    #[test]
+    fn fspx_container_reads_back() {
+        let regs = [0u8; 0x1c];
+        let code = [0xAAu8; 8];
+        let c = fspx_container(&[(0, &regs), (6, &code)], Some(&[1, 2, 3, 4]));
+        let parsed = crate::Container::parse(&c).unwrap();
+        let accc = parsed.part(crate::FourCC(*b"ACCC")).unwrap();
+        let sections = fspx_sections(accc.data).unwrap();
+        assert_eq!(sections, vec![(0, &regs[..]), (6, &code[..])]);
+        assert_eq!(parsed.part(crate::FourCC::RTS0).unwrap().data, &[1, 2, 3, 4]);
+    }
 }
 
 #[cfg(test)]

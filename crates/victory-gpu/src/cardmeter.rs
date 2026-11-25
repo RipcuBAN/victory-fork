@@ -460,7 +460,10 @@ pub(crate) fn collect() {
         m.gap_line = now;
     }
     m.frames += 1;
-    if m.frames >= 256 {
+    // `VICTORY_CARD_METER_FRAMES=<n>`: report every n frames (256 by default; the world runs at a few a second).
+    static EVERY: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let every = *EVERY.get_or_init(|| std::env::var("VICTORY_CARD_METER_FRAMES").ok().and_then(|v| v.parse().ok()).unwrap_or(256));
+    if m.frames >= every {
         let frames = m.frames as f64;
         let mut table: Vec<(String, (u64, u64))> = m.by_name.drain().collect();
         table.sort_by_key(|&(_, (_, us))| std::cmp::Reverse(us));
