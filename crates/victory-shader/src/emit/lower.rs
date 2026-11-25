@@ -1048,6 +1048,12 @@ pub(super) fn with_first_half_pairs<R>(translate: impl FnOnce() -> R) -> R {
     result
 }
 
+/// `VICTORY_WAVE_RACY_LDS=1`: see where it is read in the wave choice.
+fn racy_lds() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WAVE_RACY_LDS").is_some_and(|v| v == "1"))
+}
+
 pub(super) fn host_max_wave() -> u32 {
     #[cfg(test)]
     if let Some(lanes) = TEST_HOST_WAVE.get() {
@@ -1354,6 +1360,16 @@ impl<'a> Lower<'a> {
                                     need(b);
                                 }
                             }
+                        }
+                        if !lds_ok && !crosses && racy_lds() {
+                            // shortcut: `VICTORY_WAVE_RACY_LDS=1`, two host waves of 32 with no
+                            // barrier between them: what one half writes to LDS inside a lane
+                            // branch the other may read before it lands (approximate). Without
+                            // it the program keeps 64-lane waves, which a 32-lane host (NVIDIA)
+                            // refuses, and its pass does not run at all. No barrier is added, so
+                            // it cannot hang the group. Upgrade: run both console halves in one
+                            // host wave (two lanes a thread).
+                            wave = 32;
                         }
                         if lds_ok {
                             wave = 32;
