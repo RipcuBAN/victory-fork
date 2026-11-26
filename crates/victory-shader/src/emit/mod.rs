@@ -345,6 +345,10 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     }
 }
 
+/// Group barriers in the compute programs translated since the start (the last lowering of
+/// each: the one a program keeps, but for the rare program a later form failed after).
+pub static BARRIERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
     let c = Container::parse(container)?;
     let programs = crate::native::container_programs(&c)?;
@@ -392,6 +396,23 @@ pub static LOCAL_FIRST: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomic
 
 /// Emits a program whose earlier stages already ran.
 pub fn emit(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+) -> Result<HostShader, ShaderError> {
+    let r = emit_any(c, native, p, st, io, res);
+    if let Ok(s) = &r
+        && s.stage == HwStage::Cs
+    {
+        BARRIERS.fetch_add(lower::last_barriers(), std::sync::atomic::Ordering::Relaxed);
+    }
+    r
+}
+
+fn emit_any(
     c: &Container,
     native: &NativeProgram,
     p: &ir::Program,

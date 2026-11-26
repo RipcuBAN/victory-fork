@@ -408,6 +408,23 @@ impl Module {
         }
     }
 
+    /// How many instructions `block` holds (where the next one there goes).
+    pub fn body_len(&self, block: usize) -> usize {
+        self.blocks[block].body.len()
+    }
+
+    /// Whether the instructions of `block` from `from` on touch no memory and call nothing
+    /// (arithmetic, casts, compares, selects, address arithmetic), or with `loads` also load.
+    pub fn quiet_since(&self, block: usize, from: usize, loads: bool) -> bool {
+        self.blocks[block].body.get(from..).is_some_and(|body| {
+            body.iter().all(|&i| match self.insts[i as usize].op {
+                Op::Bin(..) | Op::Cast(..) | Op::Cmp(..) | Op::Select(..) | Op::Extract(..) | Op::Gep(..) => true,
+                Op::Load(_) => loads,
+                _ => false,
+            })
+        })
+    }
+
     fn push(&mut self, block: usize, ty: Ty, op: Op) -> V {
         let i = self.insts.len() as u32;
         self.insts.push(Inst { ty, op });

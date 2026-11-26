@@ -287,6 +287,12 @@ struct Lower<'a> {
     host_only: bool,
     /// Exchanged ballots by (block, lane bit): another mask of the same bits reuses them.
     bit_ballots: HashMap<(usize, V), (V, V)>,
+    /// The last group barrier made: (block, its instruction count after it, mode) — a barrier
+    /// right after it with nothing between that touches memory is the same barrier
+    /// ([`Self::barrier_at`]).
+    last_barrier: Option<(usize, usize, u32)>,
+    /// Group barriers this lowering made (the title's and ours).
+    barriers: u64,
     /// Console lanes 0 and 32 of a VGPR value, once a `v_readlane_b32` of one of them took
     /// both through LDS (see the readlane lowering).
     lane_pairs: HashMap<Value, (V, V)>,
@@ -464,6 +470,15 @@ pub(super) fn needs_every_lane(what: &str) -> bool {
 /// (its "... where not every lane runs" refusals), which it forgets.
 pub(super) fn take_needs() -> Vec<usize> {
     NEEDS.take()
+}
+
+thread_local! {
+    static LAST_BARRIERS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The group barriers of this thread's last lowering that got to its end.
+pub(super) fn last_barriers() -> u64 {
+    LAST_BARRIERS.with(|c| c.get())
 }
 
 fn need(block: usize) {
@@ -1611,6 +1626,8 @@ impl<'a> Lower<'a> {
             pre: HashMap::new(),
             host_only: false,
             bit_ballots: HashMap::new(),
+            last_barrier: None,
+            barriers: 0,
             lane_pairs: HashMap::new(),
             halves,
             wave_base: None,
@@ -2435,6 +2452,7 @@ impl<'a> Lower<'a> {
         if let Some(b) = self.owed.take() {
             self.group_sync(b);
         }
+        LAST_BARRIERS.with(|c| c.set(self.barriers));
         let user_data = self.user_reads.values().copied().collect();
         self.s.samplers = self.samplers.len() as u32;
         let root_cbvs = self.s.root_cbvs.iter().map(|r| r.0).collect();
@@ -4002,10 +4020,32 @@ impl<'a> Lower<'a> {
 
     /// A group barrier with an LDS fence in `block`.
     fn group_sync(&mut self, block: usize) {
-        self.paid(block, 9);
-        let mode = self.s.m.i32(meeting_mode());
+        self.barrier_at(block, meeting_mode(), false);
+    }
+
+    /// A group barrier of `mode` (DXIL bits) at the end of `block`, unless the last one made is
+    /// there already with nothing since that touches memory (`reads`: nothing but LDS reads,
+    /// for a barrier before a read: two reads need no meeting between them) and at least
+    /// this mode.
+    fn barrier_at(&mut self, block: usize, mode: u32, reads: bool) {
+        // `VICTORY_BARRIER_MERGE=0`: every barrier made, as before
+        static MERGE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let merge = *MERGE.get_or_init(|| std::env::var_os("VICTORY_BARRIER_MERGE").is_none_or(|v| v != "0"));
+        if merge
+            && let Some((b, len, m)) = self.last_barrier
+            && b == block
+            && m & mode == mode
+            && self.s.m.quiet_since(block, len, reads)
+        {
+            // (an exchange owed since then read its dwords after that barrier: still owed)
+            return;
+        }
+        self.paid(block, mode);
+        let k = self.s.m.i32(mode);
         let void = self.s.t.void;
-        self.s.op(block, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+        self.s.op(block, "barrier", Attr::NoDuplicate, void, 80, &[k]);
+        self.last_barrier = Some((block, self.s.m.body_len(block), mode));
+        self.barriers += 1;
     }
 
     /// A barrier of `mode` (DXIL bits) goes at the end of `block`: with the group wait and the
@@ -5238,11 +5278,11 @@ impl<'a> Lower<'a> {
             && self.lds_meet.as_ref().is_none_or(|(all, _)| all[b])
         {
             // the two host waves of a console wave meet before each LDS access: what the other
-            // half wrote is visible, and what it still reads is not overwritten
-            self.paid(self.cur, meeting_mode());
-            let mode = self.s.m.i32(meeting_mode());
-            let void = self.s.t.void;
-            self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+            // half wrote is visible, and what it still reads is not overwritten (a read
+            // straight after reads since the last meeting needs none)
+            let read = name.starts_with("ds_read");
+            let c = self.cur;
+            self.barrier_at(c, meeting_mode(), read);
         }
         let r = match &inst.fields {
             Fields::Sop { .. } => self.sop(inst),
@@ -5267,6 +5307,7 @@ impl<'a> Lower<'a> {
                 let void = self.s.t.void;
                 self.s
                     .op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+                self.barriers += 1;
                 Ok(())
             }
             Fields::Sopp { .. } => Ok(()),
@@ -5305,10 +5346,8 @@ impl<'a> Lower<'a> {
     /// The two host waves of a console wave meet (a group barrier with a shared-memory
     /// fence): LDS writes before are seen by reads after.
     fn lds_meeting(&mut self) {
-        self.paid(self.cur, meeting_mode());
-        let mode = self.s.m.i32(meeting_mode());
-        let void = self.s.t.void;
-        self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+        let c = self.cur;
+        self.barrier_at(c, meeting_mode(), false);
     }
 
     /// Whether `v` is a register no program reads as a number: a descriptor dword without
