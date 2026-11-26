@@ -356,6 +356,7 @@ pub fn run(
         "             {} emitted of {} mesh programs; {} validated, {} pipelines",
         t.ms_emitted, t.ms_programs, t.ms_validated, t.ms_pipelines
     );
+    println!("             {} wave64 compute programs in the local form first (VICTORY_WAVE_LOCAL_FIRST)", victory_shader::emit::LOCAL_FIRST.load(std::sync::atomic::Ordering::Relaxed));
     if !pairs.is_empty() {
         let host = Host::new(false).map_err(anyhow::Error::msg)?;
         let kept = lock(&kept);

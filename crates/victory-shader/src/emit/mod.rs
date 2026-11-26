@@ -370,6 +370,16 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
     emit(&c, &native, &p, &st, &io, &res)
 }
 
+/// Whether wave64 compute programs try the local form first (`VICTORY_WAVE_LOCAL_FIRST=1`,
+/// off by default; part of the translation: the cache keys on it).
+fn local_first() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_WAVE_LOCAL_FIRST").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// Programs [`local_first`] translated in the local form, since the start.
+pub static LOCAL_FIRST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Emits a program whose earlier stages already ran.
 pub fn emit(
     c: &Container,
@@ -381,6 +391,26 @@ pub fn emit(
 ) -> Result<HostShader, ShaderError> {
     // (what an earlier program's lowering on this thread left behind)
     lower::take_needs();
+    // `VICTORY_WAVE_LOCAL_FIRST=1`: a console wave64 compute program with no
+    // LDS access, whose wave-wide values the local idiom check accepts
+    // ([`lower::wave_local`]: waterfall loops, the allocation idiom), runs
+    // with each host wave as a wave of its own from the start, not only when
+    // the exchanging form fails: no exchange between the halves, so none of
+    // its group barriers (148 in `ProjDecalReduceClassification_Scalarized`,
+    // 3.2 ms a frame on an RTX 3060). Without LDS no half can see the other's
+    // writes out of the console's lockstep order.
+    if local_first()
+        && native.stage == HwStage::Cs
+        && native.wave64
+        && lower::host_max_wave() == 32
+        && !p.blocks.iter().flat_map(|b| &b.insts).any(|i| i.name().starts_with("ds_"))
+        && lower::wave_local(p, st).is_ok()
+        && let Ok((shader, wave)) = lower::with_local_waves(|| emit_program(c, native, p, st, io, res))
+        && wave != Some(64)
+    {
+        LOCAL_FIRST.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return Ok(shader);
+    }
     let original = emit_program(c, native, p, st, io, res);
     // A console wave64 compute program on a host of 32-lane waves that
     // still needs 64 lanes, or whose cross-lane code sits where not every
