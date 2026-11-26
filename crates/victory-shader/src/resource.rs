@@ -3542,7 +3542,8 @@ pub(crate) mod tests {
     /// Why resource tracking refuses `words`.
     fn refusal(words: &[u32], wave64: bool) -> &'static str {
         match waterfall(words, wave64) {
-            Err(ShaderError::Unsupported { what, .. }) => what,
+            // (without the " (n)" that tells the compares' refusals apart)
+            Err(ShaderError::Unsupported { what, .. }) => what.split(" (").next().unwrap_or(what),
             other => panic!("not refused: {other:?}"),
         }
     }

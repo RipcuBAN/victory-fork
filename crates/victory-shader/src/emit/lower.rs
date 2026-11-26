@@ -274,6 +274,15 @@ struct Lower<'a> {
     clane: Option<V>,
     /// The first exchange dword of this thread's console wave ([`Self::exchange_pair`]).
     pair: Option<V>,
+    /// The DXIL block whose last exchange still owes its closing barrier (the reads of its
+    /// dwords before they are written again): a later barrier in that block pays it, else it
+    /// goes at the end of that block ([`Self::exchange_start`]).
+    owed: Option<usize>,
+    /// The exchange dwords in use: the second four of the console wave's eight when set.
+    bank: bool,
+    /// Console lanes 0 and 32 of a VGPR value, once a `v_readlane_b32` of one of them took
+    /// both through LDS (see the readlane lowering).
+    lane_pairs: HashMap<Value, (V, V)>,
     /// A console wave64 program in host waves of 32: the LDS dword counting the console threads
     /// handed to host waves (`wave_base`), and the base made in the entry block.
     halves: Option<u32>,
@@ -1378,8 +1387,9 @@ impl<'a> Lower<'a> {
                                 // lanes 32..63 are the other host wave: masks, lane reads and lane
                                 // numbers go through two exchange dwords past the program's LDS
                                 exchange = Some((s.lds_dwords, group <= 32, all));
-                                // four a console wave: two values at once ([`Lower::exchange_halves2`])
-                                s.lds_dwords += 4 * group.div_ceil(64);
+                                // eight a console wave: two values at once ([`Lower::exchange_halves2`]),
+                                // in two banks that take turns ([`Lower::exchange_start`])
+                                s.lds_dwords += 8 * group.div_ceil(64);
                             }
                         }
                     }
@@ -1588,6 +1598,9 @@ impl<'a> Lower<'a> {
             exchange,
             clane: None,
             pair: None,
+            owed: None,
+            bank: false,
+            lane_pairs: HashMap::new(),
             halves,
             wave_base: None,
             flat: None,
@@ -2321,6 +2334,9 @@ impl<'a> Lower<'a> {
             self.exit(b)?;
         }
         self.fill_phis()?;
+        if let Some(b) = self.owed.take() {
+            self.group_sync(b);
+        }
         let user_data = self.user_reads.values().copied().collect();
         self.s.samplers = self.samplers.len() as u32;
         let root_cbvs = self.s.root_cbvs.iter().map(|r| r.0).collect();
@@ -3883,14 +3899,45 @@ impl<'a> Lower<'a> {
 
     /// A group barrier with an LDS fence in `block`.
     fn group_sync(&mut self, block: usize) {
+        self.paid(block, 9);
         let mode = self.s.m.i32(meeting_mode());
         let void = self.s.t.void;
         self.s.op(block, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
     }
 
+    /// A barrier of `mode` (DXIL bits) goes at the end of `block`: with the group wait and the
+    /// LDS fence it pays the barrier an exchange there owes.
+    fn paid(&mut self, block: usize, mode: u32) {
+        if mode & 9 == 9 && self.owed == Some(block) {
+            self.owed = None;
+        }
+    }
+
+    /// The exchange dwords for an exchange starting in `at`. An exchange straight after another
+    /// in the same block takes the other bank, whose last reads came before that one's barrier,
+    /// so the other's closing barrier is not needed; one owed elsewhere goes at the end of its
+    /// block, which every thread that made that exchange runs to.
+    fn exchange_start(&mut self, at: usize, slot: u32) -> V {
+        let pair = self.exchange_pair(slot);
+        match self.owed.take() {
+            Some(b) if b == at => self.bank = !self.bank,
+            Some(b) => self.group_sync(b),
+            None => {}
+        }
+        if !self.bank {
+            return pair;
+        }
+        let four = self.s.m.i32(4);
+        self.s.m.bin(at, Bin::Add, pair, four)
+    }
+
     /// `exchange`: each host wave gives `mine` (the same in all its lanes) for its half; both get
     /// (lower half's, upper half's). A group with no upper half gets 0 for it.
+    #[track_caller]
     fn exchange_halves(&mut self, at: usize, mine: V) -> (V, V) {
+        if std::env::var_os("VICTORY_EXCHANGE_WHY").is_some() && self.exchange.as_ref().is_some_and(|e| !e.1) && !self.local {
+            eprintln!("EXCHANGE {}", std::panic::Location::caller().line());
+        }
         let Some((slot, small, _)) = self.exchange.as_ref().map(|(a, b, _)| (*a, *b, ())) else {
             let z = self.s.m.i32(0);
             return (mine, z);
@@ -3909,7 +3956,7 @@ impl<'a> Lower<'a> {
             return (lo, hi);
         }
         // the pair of dwords of this thread's console wave: its half's, then both
-        let pair = self.exchange_pair(slot);
+        let pair = self.exchange_start(at, slot);
         let cl = self.console_lane();
         let five = self.s.m.i32(5);
         let half = self.s.m.bin(at, Bin::LShr, cl, five);
@@ -3925,13 +3972,57 @@ impl<'a> Lower<'a> {
         let lo = self.s.m.load(at, p0);
         let hi = self.s.m.load(at, p1);
         // the slots are written again only after every thread read them
-        self.group_sync(at);
+        self.owed = Some(at);
         (lo, hi)
+    }
+
+    /// Lanes 0 and 32 of `y` when it is `v_add_f32 y, s, x` (no modifiers) of a scalar or
+    /// constant `s` and a value `x` whose lanes 0 and 32 are known ([`Lower::lane_pairs`]):
+    /// each lane's sum, made here as the lowering makes that add.
+    fn lane_pair_of_sum(&mut self, y: Value) -> Result<Option<(V, V)>, Why> {
+        // (in the block being lowered, which every lane runs: lane 0 and 32 ran the add)
+        let Some(def) = self.x.p.blocks[self.cur_ir].insts.iter().find(|i| i.writes.iter().any(|w| w.1 == y)) else {
+            return Ok(None);
+        };
+        if def.name() != "v_add_f32" {
+            return Ok(None);
+        }
+        let Fields::Valu(f) = &def.fields else { return Ok(None) };
+        if f.abs != 0 || f.neg != 0 || f.omod != 0 || f.clamp || f.dpp.is_some() || f.sdwa.is_some() || f.src.len() != 2 {
+            return Ok(None);
+        }
+        // which operand is the known vector, which the scalar
+        let known = |l: &Self, k: usize| match f.src[k] {
+            Operand::Vector { reg, .. } => def.read(Reg::V(reg)).and_then(|x| l.lane_pairs.get(&x).copied()),
+            _ => None,
+        };
+        let scalar = |k: usize| matches!(f.src[k], Operand::Scalar { .. } | Operand::Const(_) | Operand::Literal(_));
+        let (pair, other) = if let (Some(p), true) = (known(self, 0), scalar(1)) {
+            (p, 1)
+        } else if let (Some(p), true) = (known(self, 1), scalar(0)) {
+            (p, 0)
+        } else {
+            return Ok(None);
+        };
+        let s = self.fsrc(def, other)?;
+        let c = self.cur;
+        let lane = |l: &mut Self, x: V| {
+            let xf = l.as_float(x);
+            let r = if other == 1 { l.s.m.bin(c, Bin::Add, xf, s) } else { l.s.m.bin(c, Bin::Add, s, xf) };
+            l.as_int(r)
+        };
+        let y0 = lane(self, pair.0);
+        let y32 = lane(self, pair.1);
+        Ok(Some((y0, y32)))
     }
 
     /// [`Self::exchange_halves`] of two values at once: both halves' `a` and `b` through the
     /// wave's four exchange dwords, behind one pair of group barriers instead of two.
+    #[track_caller]
     fn exchange_halves2(&mut self, at: usize, a: V, b: V) -> ((V, V), (V, V)) {
+        if std::env::var_os("VICTORY_EXCHANGE_WHY").is_some() && self.exchange.as_ref().is_some_and(|e| !e.1) && !self.local {
+            eprintln!("EXCHANGE {}", std::panic::Location::caller().line());
+        }
         let small = self.exchange.as_ref().is_none_or(|e| e.1);
         if small || self.local {
             let x = self.exchange_halves(at, a);
@@ -3939,7 +4030,7 @@ impl<'a> Lower<'a> {
             return (x, y);
         }
         let slot = self.exchange.as_ref().map_or(0, |e| e.0);
-        let pair = self.exchange_pair(slot);
+        let pair = self.exchange_start(at, slot);
         let cl = self.console_lane();
         let five = self.s.m.i32(5);
         let half = self.s.m.bin(at, Bin::LShr, cl, five);
@@ -3954,7 +4045,7 @@ impl<'a> Lower<'a> {
         let pbm = self.s.m.element(at, lds, ib);
         self.s.m.store(at, pbm, b);
         self.group_sync(at);
-        let mut read = |l: &mut Self, k: u32| {
+        let read = |l: &mut Self, k: u32| {
             let kk = l.s.m.i32(k);
             let i = l.s.m.bin(at, Bin::Add, pair, kk);
             let ptr = l.s.m.element(at, lds, i);
@@ -3962,7 +4053,7 @@ impl<'a> Lower<'a> {
         };
         let (a0, a1, b0, b1) = (read(self, 0), read(self, 1), read(self, 2), read(self, 3));
         // the dwords are written again only after every thread read them
-        self.group_sync(at);
+        self.owed = Some(at);
         ((a0, a1), (b0, b1))
     }
 
@@ -3976,8 +4067,8 @@ impl<'a> Lower<'a> {
         let thread = self.console_thread();
         let six = self.s.m.i32(6);
         let wave = self.s.m.bin(e, Bin::LShr, thread, six);
-        let two = self.s.m.i32(2);
-        let twice = self.s.m.bin(e, Bin::Shl, wave, two);
+        let three = self.s.m.i32(3);
+        let twice = self.s.m.bin(e, Bin::Shl, wave, three);
         let base = self.s.m.i32(slot);
         let v = self.s.m.bin(e, Bin::Add, base, twice);
         self.pair = Some(v);
@@ -5003,6 +5094,7 @@ impl<'a> Lower<'a> {
         {
             // the two host waves of a console wave meet before each LDS access: what the other
             // half wrote is visible, and what it still reads is not overwritten
+            self.paid(self.cur, meeting_mode());
             let mode = self.s.m.i32(meeting_mode());
             let void = self.s.t.void;
             self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
@@ -5025,6 +5117,7 @@ impl<'a> Lower<'a> {
                 if !waits {
                     mode &= !1;
                 }
+                self.paid(self.cur, mode);
                 let mode = self.s.m.i32(mode);
                 let void = self.s.t.void;
                 self.s
@@ -5067,6 +5160,7 @@ impl<'a> Lower<'a> {
     /// The two host waves of a console wave meet (a group barrier with a shared-memory
     /// fence): LDS writes before are seen by reads after.
     fn lds_meeting(&mut self) {
+        self.paid(self.cur, meeting_mode());
         let mode = self.s.m.i32(meeting_mode());
         let void = self.s.t.void;
         self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
@@ -7838,9 +7932,53 @@ impl<'a> Lower<'a> {
                         need(self.cur_ir);
                         return Err("a lane read where not every lane runs");
                     }
+                    // Lane 0 or 32: both go through LDS at once and are kept, and a later
+                    // read of 0 or 32 of that value, or of it plus a scalar (the second
+                    // read of a wave64 sum: `v_readlane s, v, 32; v_add_f32 v, s, v;
+                    // v_readlane s, v, 0`), needs no exchange of its own.
+                    if let Some(l @ (0 | 32)) = self.s.m.int_value(lane)
+                        && let Some(&Operand::Vector { reg, .. }) = v.src.first()
+                        && let Some(xv) = inst.read(Reg::V(reg))
+                    {
+                        let pick = |(x0, x32): (V, V)| if l == 0 { x0 } else { x32 };
+                        if let Some(&pair) = self.lane_pairs.get(&xv) {
+                            if std::env::var_os("VICTORY_EXCHANGE_WHY").is_some() { eprintln!("READLANE {} {}", "kept", l); }
+                            return int(self, pick(pair));
+                        }
+                        if let Some(pair) = self.lane_pair_of_sum(xv)? {
+                            if std::env::var_os("VICTORY_EXCHANGE_WHY").is_some() { eprintln!("READLANE {} {}", "sum", l); }
+                            self.lane_pairs.insert(xv, pair);
+                            return int(self, pick(pair));
+                        }
+                        let cl = self.console_lane();
+                        let k = self.exchange_start(self.cur, slot);
+                        let lds = self.s.lds();
+                        for (own, at_k) in [(0u32, 0u32), (32, 1)] {
+                            let o = self.s.m.i32(own);
+                            let is = self.s.m.cmp(self.cur, pred::EQ, cl, o);
+                            let at = self.begin_guarded(Some(is));
+                            let off = self.s.m.i32(at_k);
+                            let i = self.s.m.bin(self.cur, Bin::Add, k, off);
+                            let ptr = self.s.m.element(self.cur, lds, i);
+                            self.s.m.store(self.cur, ptr, a);
+                            self.end_guarded(at, &[]);
+                        }
+                        let c2 = self.cur;
+                        self.group_sync(c2);
+                        let p0 = self.s.m.element(c2, lds, k);
+                        let one = self.s.m.i32(1);
+                        let k1 = self.s.m.bin(c2, Bin::Add, k, one);
+                        let p1 = self.s.m.element(c2, lds, k1);
+                        let (x0, x32) = (self.s.m.load(c2, p0), self.s.m.load(c2, p1));
+                        self.owed = Some(c2);
+                        self.lane_pairs.insert(xv, (x0, x32));
+                        if std::env::var_os("VICTORY_EXCHANGE_WHY").is_some() { eprintln!("READLANE {} {}", "pair", l); }
+                        return int(self, pick((x0, x32)));
+                    }
+                    if std::env::var_os("VICTORY_EXCHANGE_WHY").is_some() { eprintln!("READLANE {} {}", "any", self.s.m.int_value(lane).map_or(-1, |v| v as i64)); }
                     let cl = self.console_lane();
                     let is = self.s.m.cmp(self.cur, pred::EQ, cl, lane);
-                    let k = self.exchange_pair(slot);
+                    let k = self.exchange_start(self.cur, slot);
                     let at = self.begin_guarded(Some(is));
                     let lds = self.s.lds();
                     let ptr = self.s.m.element(self.cur, lds, k);
@@ -7850,7 +7988,7 @@ impl<'a> Lower<'a> {
                     self.group_sync(c2);
                     let ptr = self.s.m.element(c2, lds, k);
                     let r = self.s.m.load(c2, ptr);
-                    self.group_sync(c2);
+                    self.owed = Some(c2);
                     return int(self, r);
                 }
                 let r = self.read_lane(a, lane);

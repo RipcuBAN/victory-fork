@@ -370,6 +370,16 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
     emit(&c, &native, &p, &st, &io, &res)
 }
 
+/// Whether wave64 compute programs try the form without skip branches first
+/// (`VICTORY_WAVE_SKIPLESS`, on unless `0`; part of the translation).
+fn skipless_first() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_WAVE_SKIPLESS").map_or(true, |v| v.trim() != "0"))
+}
+
+/// Programs [`skipless_first`] translated in that form, since the start.
+pub static SKIPLESS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Whether wave64 compute programs try the local form first (`VICTORY_WAVE_LOCAL_FIRST=1`,
 /// off by default; part of the translation: the cache keys on it).
 fn local_first() -> bool {
@@ -391,6 +401,26 @@ pub fn emit(
 ) -> Result<HostShader, ShaderError> {
     // (what an earlier program's lowering on this thread left behind)
     lower::take_needs();
+    // `VICTORY_WAVE_SKIPLESS` (on unless `0`): a console wave64 compute program on 32-lane
+    // host waves first tries the form without the branches that only skip code no lane is
+    // left for ([`ir::without_skips`], deep; exact: a skip the code after it could see is
+    // kept). Each such branch is a decision of the whole console wave, so the halves
+    // exchange their answers behind two group barriers; walked with EXEC clear instead, it
+    // needs none. Kept only if it translates at 32 lanes.
+    if skipless_first()
+        && native.stage == HwStage::Cs
+        && native.wave64
+        && lower::host_max_wave() == 32
+        && let Some(q) = ir::without_skips(p, true)
+        && let Ok(qst) = structure::structure(&q)
+        && let Ok(qio) = io::raise(&q, native)
+        && let Ok(qres) = resource::track(&q, &native.layout, native.stage, Some(&qst))
+        && let Ok((shader, wave)) = emit_program(c, native, &q, &qst, &qio, &qres)
+        && wave != Some(64)
+    {
+        SKIPLESS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return Ok(shader);
+    }
     // `VICTORY_WAVE_LOCAL_FIRST=1`: a console wave64 compute program with no
     // LDS access, whose wave-wide values the local idiom check accepts
     // ([`lower::wave_local`]: waterfall loops, the allocation idiom), runs
