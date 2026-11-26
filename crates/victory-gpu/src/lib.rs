@@ -85,11 +85,16 @@ pub mod signature;
 mod texture;
 #[cfg(windows)]
 mod watch;
+
+#[cfg(windows)]
+mod upscale;
 #[cfg(windows)]
 mod texback;
 
 #[cfg(windows)]
 pub use host::on_failure;
+#[cfg(windows)]
+pub use upscale::hook as upscaler_dispatch;
 #[cfg(windows)]
 pub use inplace::{title_memory_freeing, title_memory_section, title_memory_view};
 #[cfg(windows)]

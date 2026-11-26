@@ -2116,7 +2116,9 @@ fn host_texture_as(
     }
     // The clear value names the format too: format, then color or depth
     // and stencil (5 words).
-    let clear_value = (!clear.is_null()).then(|| {
+    // (a clear value is refused for a texture that is no target: the
+    // upscaler's shared-exponent one as Series S, shadowdog00 a85572eb)
+    let clear_value = (!clear.is_null() && d.flags & (TARGET | DEPTH) != 0).then(|| {
         // SAFETY: the title passes a whole clear value.
         let mut value = unsafe { clear.cast::<[u32; 5]>().read_unaligned() };
         value[0] = pc_format(value[0]);
