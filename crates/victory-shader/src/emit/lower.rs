@@ -1378,7 +1378,8 @@ impl<'a> Lower<'a> {
                                 // lanes 32..63 are the other host wave: masks, lane reads and lane
                                 // numbers go through two exchange dwords past the program's LDS
                                 exchange = Some((s.lds_dwords, group <= 32, all));
-                                s.lds_dwords += 2 * group.div_ceil(64);
+                                // four a console wave: two values at once ([`Lower::exchange_halves2`])
+                                s.lds_dwords += 4 * group.div_ceil(64);
                             }
                         }
                     }
@@ -2072,8 +2073,7 @@ impl<'a> Lower<'a> {
                 need(self.cur_ir);
                 return Err("a wave reduction where not every lane runs");
             }
-            let (lo0, lo1) = self.exchange_halves(self.cur, r_lo);
-            let (hi0, hi1) = self.exchange_halves(self.cur, r_hi);
+            let ((lo0, lo1), (hi0, hi1)) = self.exchange_halves2(self.cur, r_lo, r_hi);
             let c = self.cur;
             let d0 = self
                 .s
@@ -3929,6 +3929,43 @@ impl<'a> Lower<'a> {
         (lo, hi)
     }
 
+    /// [`Self::exchange_halves`] of two values at once: both halves' `a` and `b` through the
+    /// wave's four exchange dwords, behind one pair of group barriers instead of two.
+    fn exchange_halves2(&mut self, at: usize, a: V, b: V) -> ((V, V), (V, V)) {
+        let small = self.exchange.as_ref().is_none_or(|e| e.1);
+        if small || self.local {
+            let x = self.exchange_halves(at, a);
+            let y = self.exchange_halves(at, b);
+            return (x, y);
+        }
+        let slot = self.exchange.as_ref().map_or(0, |e| e.0);
+        let pair = self.exchange_pair(slot);
+        let cl = self.console_lane();
+        let five = self.s.m.i32(5);
+        let half = self.s.m.bin(at, Bin::LShr, cl, five);
+        let two = self.s.m.i32(2);
+        let lds = self.s.lds();
+        // dwords pair+0, pair+1: the halves' `a`; pair+2, pair+3: their `b`
+        let ia = self.s.m.bin(at, Bin::Add, pair, half);
+        let pb = self.s.m.bin(at, Bin::Add, pair, two);
+        let ib = self.s.m.bin(at, Bin::Add, pb, half);
+        let pa = self.s.m.element(at, lds, ia);
+        self.s.m.store(at, pa, a);
+        let pbm = self.s.m.element(at, lds, ib);
+        self.s.m.store(at, pbm, b);
+        self.group_sync(at);
+        let mut read = |l: &mut Self, k: u32| {
+            let kk = l.s.m.i32(k);
+            let i = l.s.m.bin(at, Bin::Add, pair, kk);
+            let ptr = l.s.m.element(at, lds, i);
+            l.s.m.load(at, ptr)
+        };
+        let (a0, a1, b0, b1) = (read(self, 0), read(self, 1), read(self, 2), read(self, 3));
+        // the dwords are written again only after every thread read them
+        self.group_sync(at);
+        ((a0, a1), (b0, b1))
+    }
+
     /// The first of the two exchange dwords of this thread's console wave (made in the entry
     /// block): a group of several console waves has a pair for each.
     fn exchange_pair(&mut self, slot: u32) -> V {
@@ -3939,8 +3976,8 @@ impl<'a> Lower<'a> {
         let thread = self.console_thread();
         let six = self.s.m.i32(6);
         let wave = self.s.m.bin(e, Bin::LShr, thread, six);
-        let one = self.s.m.i32(1);
-        let twice = self.s.m.bin(e, Bin::Shl, wave, one);
+        let two = self.s.m.i32(2);
+        let twice = self.s.m.bin(e, Bin::Shl, wave, two);
         let base = self.s.m.i32(slot);
         let v = self.s.m.bin(e, Bin::Add, base, twice);
         self.pair = Some(v);
@@ -7894,8 +7931,7 @@ impl<'a> Lower<'a> {
                     } else {
                         let i32t = self.s.t.i32;
                         let has = self.s.m.cast(c, Cast::ZExt, any, i32t);
-                        let (lo_has, hi_has) = self.exchange_halves(c, has);
-                        let (lo, hi) = self.exchange_halves(c, mine);
+                        let ((lo_has, hi_has), (lo, hi)) = self.exchange_halves2(c, has, mine);
                         let z = self.s.m.i32(0);
                         let in_lo = self.s.m.cmp(c, pred::NE, lo_has, z);
                         let in_hi = self.s.m.cmp(c, pred::NE, hi_has, z);
