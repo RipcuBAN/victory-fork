@@ -357,7 +357,13 @@ pub fn track(
     for (block, (accesses, mut reads, loads)) in offset_at {
         reads.sort_unstable();
         reads.dedup();
-        if let Ok(proof) = t.waterfall(block, &accesses, &reads) {
+        let proven = t.waterfall(block, &accesses, &reads).or_else(|why| t.waterfall_idiom(block, &reads).ok_or(why));
+        if let Err(why) = &proven
+            && std::env::var_os("VICTORY_WATERFALL_WHY").is_some()
+        {
+            eprintln!("WATERFALL-WHY {:#x}: {why}", t.inst((block, accesses[0])).machine.offset);
+        }
+        if let Ok(proof) = proven {
             out.waterfall.compares.extend(proof.compares);
             out.waterfall.reads.extend(proof.reads);
             out.waterfall.loads.extend(loads);
@@ -1919,6 +1925,69 @@ impl<'a> Tracer<'a> {
         false
     }
 
+    /// The console compiler's waterfall loop over a table offset, matched by its form where
+    /// the mask proof ([`Self::waterfall`]) does not follow its wave64 masks: one block that
+    /// branches back to itself on `s_cbranch_execnz`, closed by `s_andn2_wrexec`; each read
+    /// a `v_readfirstlane_b32` compared with its own source by a `v_cmpx_eq_u32` on EXEC; no
+    /// other instruction of the block writes EXEC, touches LDS, stores, does an atomic or a
+    /// wave operation. Such a body only reads, so a lane that takes its own value gets what
+    /// its pass of the loop would have read.
+    fn waterfall_idiom(&self, b: usize, reads: &[Value]) -> Option<Waterfall> {
+        let block = &self.p.blocks[b];
+        let n = block.insts.len();
+        if n < 3 || !matches!(block.exit, Exit::Branch { taken, not_taken } if taken == b && not_taken != b) {
+            return None;
+        }
+        if block.insts[n - 1].name() != "s_cbranch_execnz" || !block.insts[n - 2].name().starts_with("s_andn2_wrexec_b") {
+            return None;
+        }
+        let mut out = Waterfall::default();
+        for (i, inst) in block.insts[..n - 2].iter().enumerate() {
+            let name = inst.name();
+            if name.starts_with("ds_")
+                || name.contains("_store")
+                || name.contains("_atomic")
+                || name.contains("lane")  && name != "v_readfirstlane_b32"
+                || name.starts_with("v_mbcnt")
+                || name.contains("saveexec")
+                || name.contains("wrexec")
+            {
+                return None;
+            }
+            if name == "v_readfirstlane_b32" {
+                let w = inst.writes.first()?.1;
+                if !reads.contains(&w) {
+                    return None;
+                }
+                continue;
+            }
+            if name == "v_cmpx_eq_u32" {
+                let Fields::Valu(f) = &inst.fields else { return None };
+                let (Some(&Operand::Scalar { code, .. }), Some(&Operand::Vector { reg, .. })) = (f.src.first(), f.src.get(1)) else {
+                    return None;
+                };
+                let first = inst.read(Reg::S(code))?;
+                let own = inst.read(Reg::V(reg))?;
+                // the compared scalar is a read of this block, of this very VGPR value
+                let (rb, ri) = self.defs[first.0 as usize]?;
+                let read = &self.p.blocks[rb].insts[ri];
+                let Fields::Valu(rf) = &read.fields else { return None };
+                let Some(&Operand::Vector { reg: src, .. }) = rf.src.first() else { return None };
+                if rb != b || ri >= i || read.name() != "v_readfirstlane_b32" || read.read(Reg::V(src)) != Some(own) {
+                    return None;
+                }
+                out.compares.push((b, i));
+                out.reads.push(first);
+                continue;
+            }
+            // nothing else may change EXEC
+            if inst.writes.iter().any(|w| matches!(w.0, Reg::S(c) if c == EXEC || c == EXEC + 1)) {
+                return None;
+            }
+        }
+        (reads.iter().all(|v| out.reads.contains(v)) && !out.compares.is_empty()).then_some(out)
+    }
+
     /// Prove a single-block waterfall at the descriptor access. In each
     /// iteration the access serves exactly the matching lanes, and the
     /// back edge keeps exactly the other lanes active. Otherwise, why not.
@@ -1937,6 +2006,11 @@ impl<'a> Tracer<'a> {
         const LOOP: &str = "a descriptor read from the first lane outside a waterfall loop";
         const SPLIT: &str = "a waterfall loop nested in another or split over blocks";
         const SELECT: &str = "a waterfall loop whose compares do not select the access's lanes";
+                const SELECT_2: &str = "a waterfall loop whose compares do not select the access's lanes (2)";
+        const SELECT_3: &str = "a waterfall loop whose compares do not select the access's lanes (3)";
+        const SELECT_4: &str = "a waterfall loop whose compares do not select the access's lanes (4)";
+        const SELECT_5: &str = "a waterfall loop whose compares do not select the access's lanes (5)";
+        const SELECT_6: &str = "a waterfall loop whose compares do not select the access's lanes (6)";
         const RETRY: &str = "a waterfall loop whose retry does not keep the lanes still waiting";
         let access = accesses[0];
         let block = &self.p.blocks[b];
@@ -1966,16 +2040,16 @@ impl<'a> Tracer<'a> {
             .iter()
             .any(|&i| exec(&block.insts[i]) != Some(selected))
         {
-            return Err(SELECT);
+            return Err(SELECT_2);
         }
         let retry = exec(exit).ok_or(RETRY)?;
         let first = self.defs[reads[0].0 as usize].ok_or(LOOP)?;
-        let remaining = exec(self.inst(first)).ok_or(SELECT)?;
+        let remaining = exec(self.inst(first)).ok_or(SELECT_3)?;
         if reads.iter().any(|v| {
             self.defs[v.0 as usize]
                 .is_none_or(|at| at.1 >= access || exec(self.inst(at)) != Some(remaining))
         }) {
-            return Err(SELECT);
+            return Err(SELECT_4);
         }
         let reach = (lanes.reach[b], true);
         let meet = |conditions: &[(Bool, bool)]| self.meet(lanes, conditions);
@@ -2051,12 +2125,12 @@ impl<'a> Tracer<'a> {
         if reads.iter().any(|v| !out.reads.contains(v))
             || meet(&[reach, (selected, true), (remaining, false)])
         {
-            return Err(SELECT);
+            return Err(SELECT_5);
         }
         // The access must take every match.
         required.extend([reach, (selected, false)]);
         if meet(&required) {
-            return Err(SELECT);
+            return Err(SELECT_6);
         }
         // The retry must keep exactly the lanes that were eligible but did
         // not perform the access.
