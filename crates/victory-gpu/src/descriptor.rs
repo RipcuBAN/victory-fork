@@ -158,6 +158,9 @@ fn mirror(handle: u64) {
     let Some((heap, index)) = shader_slot(handle) else {
         return;
     };
+    // Renderer port #2: its record is looked at again with the title's own.
+    #[cfg(windows)]
+    crate::port_descriptors::mark(handle);
     let mut pending = heap.pending.lock().unwrap_or_else(|e| e.into_inner());
     match heap.host.get() {
         None => pending.push(index),
@@ -210,9 +213,39 @@ pub(crate) fn sync_heaps() {
         } else {
             end as usize
         };
-        let asking = std::time::Instant::now();
-        let ranges = written.take(start as usize, looked_end);
-        SYNC_PARTS[0].fetch_add(asking.elapsed().as_micros() as u64, Relaxed);
+        // Renderer port #2 (avatarmanz 9997d25, VICTORY_PORT_DESCRIPTORS=1): the slots the
+        // title's patched stores and our own calls marked, in place of every changed page;
+        // every few frames some pages the watch says were written are looked at whole too.
+        #[cfg(windows)]
+        let port = crate::port_descriptors::adopted(start);
+        #[cfg(not(windows))]
+        let port = false;
+        let ranges: Vec<(usize, usize)> = if port {
+            let frame = crate::frame::current();
+            let mut r: Vec<(usize, usize)> = crate::port_descriptors::take(start)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(first, n)| {
+                    let from = start as usize + first as usize * step as usize;
+                    (from, (from + n as usize * step as usize).min(looked_end))
+                })
+                .collect();
+            if crate::port_descriptors::ask_due(frame) {
+                let asking = std::time::Instant::now();
+                let taken = written.take(start as usize, looked_end);
+                SYNC_PARTS[0].fetch_add(asking.elapsed().as_micros() as u64, Relaxed);
+                crate::port_descriptors::asked(&taken);
+            }
+            for page in crate::port_descriptors::to_check(frame) {
+                r.push((page.max(start as usize), (page + crate::watch::PAGE).min(looked_end)));
+            }
+            r
+        } else {
+            let asking = std::time::Instant::now();
+            let taken = written.take(start as usize, looked_end);
+            SYNC_PARTS[0].fetch_add(asking.elapsed().as_micros() as u64, Relaxed);
+            taken
+        };
         for (range_from, range_end) in ranges {
             let mut page = range_from & !(crate::watch::PAGE - 1);
             while page < range_end {
@@ -536,6 +569,7 @@ impl Drop for Heap {
         let at = std::ptr::from_ref::<Heap>(self) as usize;
         let mut heaps = SHADER_HEAPS.write().unwrap_or_else(|e| e.into_inner());
         heaps.retain(|&(_, _, h)| h != at);
+        crate::port_descriptors::let_go(self.start);
     }
 }
 
@@ -1406,6 +1440,11 @@ pub(crate) extern "system" fn create_heap(
             .then(|| crate::watch::track(start as usize, size as usize, true))
             .flatten(),
     });
+    // Renderer port #2: the title's own stores tell this heap's slots.
+    #[cfg(windows)]
+    if placed && visible && desc.kind == VIEWS_KIND {
+        crate::port_descriptors::adopt(start, desc.count);
+    }
     #[cfg(windows)]
     if visible {
         let at = std::ptr::from_ref::<Heap>(&heap) as usize;

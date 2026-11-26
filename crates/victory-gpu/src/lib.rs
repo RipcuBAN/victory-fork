@@ -28,6 +28,8 @@ mod shot;
 pub mod console;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;
+#[cfg(windows)]
+pub mod port_descriptors;
 pub mod descriptor;
 pub mod device;
 #[cfg(windows)]
