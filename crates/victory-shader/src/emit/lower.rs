@@ -278,8 +278,15 @@ struct Lower<'a> {
     /// dwords before they are written again): a later barrier in that block pays it, else it
     /// goes at the end of that block ([`Self::exchange_start`]).
     owed: Option<usize>,
-    /// The exchange dwords in use: the second four of the console wave's eight when set.
+    /// The exchange dwords in use: the second eight of the console wave's sixteen when set.
     bank: bool,
+    /// Wave reductions made ahead, with an earlier one of their block behind the same
+    /// barrier ([`Self::reduce_ahead`]), by the value their section leaves.
+    pre: HashMap<Value, V>,
+    /// [`Self::shape`] gives this host wave's result, before the halves combine.
+    host_only: bool,
+    /// Exchanged ballots by (block, lane bit): another mask of the same bits reuses them.
+    bit_ballots: HashMap<(usize, V), (V, V)>,
     /// Console lanes 0 and 32 of a VGPR value, once a `v_readlane_b32` of one of them took
     /// both through LDS (see the readlane lowering).
     lane_pairs: HashMap<Value, (V, V)>,
@@ -1387,9 +1394,10 @@ impl<'a> Lower<'a> {
                                 // lanes 32..63 are the other host wave: masks, lane reads and lane
                                 // numbers go through two exchange dwords past the program's LDS
                                 exchange = Some((s.lds_dwords, group <= 32, all));
-                                // eight a console wave: two values at once ([`Lower::exchange_halves2`]),
-                                // in two banks that take turns ([`Lower::exchange_start`])
-                                s.lds_dwords += 8 * group.div_ceil(64);
+                                // sixteen a console wave: up to four values at once
+                                // ([`Lower::exchange_halves_n`]), in two banks that take turns
+                                // ([`Lower::exchange_start`])
+                                s.lds_dwords += 16 * group.div_ceil(64);
                             }
                         }
                     }
@@ -1600,6 +1608,9 @@ impl<'a> Lower<'a> {
             pair: None,
             owed: None,
             bank: false,
+            pre: HashMap::new(),
+            host_only: false,
+            bit_ballots: HashMap::new(),
             lane_pairs: HashMap::new(),
             halves,
             wave_base: None,
@@ -1841,7 +1852,14 @@ impl<'a> Lower<'a> {
         const UNKNOWN: Why = "a whole-wave section step the simulation does not follow";
         let inst = &self.x.p.blocks[b].insts[i];
         for &(_, w) in &inst.writes {
-            let val = if self.section_out.contains(&w) {
+            let val = if let Some(&x) = self.pre.get(&w) {
+                Val::I32(x)
+            } else if self.section_out.contains(&w)
+                && !self.own_bits.totals.contains(&w)
+                && let Some(x) = self.reduce_ahead(b, start, w)
+            {
+                Val::I32(x)
+            } else if self.section_out.contains(&w) {
                 let shape = self.sections[&b][&start].shapes.get(&w).copied();
                 let own = self.own_bits.totals.contains(&w);
                 match shape.ok_or(UNKNOWN).and_then(|sh| self.shape(sh, own)) {
@@ -2008,33 +2026,113 @@ impl<'a> Lower<'a> {
                 }
                 None => {
                     let rb = bits(self, r);
+                    if self.host_only {
+                        return Ok(rb);
+                    }
                     let c = self.cur;
                     let (lo, hi) = self.exchange_halves(c, rb);
-                    let (lo, hi) = (back(self, lo), back(self, hi));
-                    match op {
-                        Op::AddU | Op::AddF => self.s.m.bin(c, Bin::Add, lo, hi),
-                        Op::Or => self.s.m.bin(c, Bin::Or, lo, hi),
-                        Op::And => self.s.m.bin(c, Bin::And, lo, hi),
-                        Op::Xor => self.s.m.bin(c, Bin::Xor, lo, hi),
-                        _ => {
-                            // FMax 35, FMin 36, IMax 37, IMin 38, UMax 39, UMin 40
-                            let code = match op {
-                                Op::MaxF => 35,
-                                Op::MinF => 36,
-                                Op::MinU => 40,
-                                Op::MaxU => 39,
-                                Op::MinI => 38,
-                                _ => 37,
-                            };
-                            self.s.op(c, &format!("binary.{sfx}"), Attr::ReadNone, ty, code, &[lo, hi])
-                        }
-                    }
+                    return Ok(self.halves_combine(c, op, lo, hi));
                 }
             }
         } else {
             r
         };
         Ok(if float { self.as_int(r) } else { r })
+    }
+
+    /// A reduction `op` of the console wave from its halves' (`lo`, `hi`, as integers).
+    fn halves_combine(&mut self, c: usize, op: super::wave::Op, lo: V, hi: V) -> V {
+        use super::wave::Op;
+        let float = matches!(op, Op::AddF | Op::MinF | Op::MaxF);
+        let (lo, hi) = if float { (self.as_float(lo), self.as_float(hi)) } else { (lo, hi) };
+        let (ty, sfx) = if float { (self.s.t.f32, "f32") } else { (self.s.t.i32, "i32") };
+        let r = match op {
+            Op::AddU | Op::AddF => self.s.m.bin(c, Bin::Add, lo, hi),
+            Op::Or => self.s.m.bin(c, Bin::Or, lo, hi),
+            Op::And => self.s.m.bin(c, Bin::And, lo, hi),
+            Op::Xor => self.s.m.bin(c, Bin::Xor, lo, hi),
+            _ => {
+                // FMax 35, FMin 36, IMax 37, IMin 38, UMax 39, UMin 40
+                let code = match op {
+                    Op::MaxF => 35,
+                    Op::MinF => 36,
+                    Op::MinU => 40,
+                    Op::MaxU => 39,
+                    Op::MinI => 38,
+                    _ => 37,
+                };
+                self.s.op(c, &format!("binary.{sfx}"), Attr::ReadNone, ty, code, &[lo, hi])
+            }
+        };
+        if float { self.as_int(r) } else { r }
+    }
+
+    /// The wave reduction leaving `w` from the section at `start` of block `b`, made with the
+    /// block's later reductions whose inputs are already there (pure values: the same
+    /// result here), up to four behind one barrier; None where `w` is no such reduction.
+    fn reduce_ahead(&mut self, b: usize, start: usize, w: Value) -> Option<V> {
+        use super::wave::{Op, Shape};
+        if self.local
+            || !self.exchange.as_ref().is_some_and(|e| !e.1)
+            || self.mask_data == MaskData::None
+            || !self.all_lanes(self.cur_ir)
+        {
+            return None;
+        }
+        let p = self.x.p;
+        let mut cands: Vec<(usize, usize, Value, Op, Shape)> = Vec::new();
+        for (&st, sec) in self.sections.get(&b)? {
+            if st < start {
+                continue;
+            }
+            for j in st + 1..sec.end {
+                for &(_, w2) in &p.blocks[b].insts[j].writes {
+                    let Some(&sh @ Shape::Active(op, src, _, _)) = sec.shapes.get(&w2) else {
+                        continue;
+                    };
+                    let later = self.section_out.contains(&w2)
+                        && !self.pre.contains_key(&w2)
+                        && !self.vals.contains_key(&w2)
+                        && self.vals.contains_key(&src);
+                    if op != Op::AddH && !self.own_bits.totals.contains(&w2) && (w2 == w || later) {
+                        cands.push((st, j, w2, op, sh));
+                    }
+                }
+            }
+        }
+        cands.sort_by_key(|c| (c.0, c.1));
+        cands.dedup_by_key(|c| c.2);
+        if cands.len() < 2 || !cands.iter().any(|c| c.2 == w) {
+            return None;
+        }
+        self.host_only = true;
+        let mut made = Vec::new();
+        for &(_, _, w2, op, sh) in &cands {
+            match self.shape(sh, false) {
+                Ok(h) => made.push((w2, op, h)),
+                Err(_) if w2 == w => {
+                    self.host_only = false;
+                    return None;
+                }
+                Err(_) => {}
+            }
+        }
+        self.host_only = false;
+        let c = self.cur;
+        let mut mine = None;
+        for chunk in made.chunks(4) {
+            let hs: Vec<V> = chunk.iter().map(|m| m.2).collect();
+            let pairs = self.exchange_halves_n(c, &hs);
+            for (&(w2, op, _), (lo, hi)) in chunk.iter().zip(pairs) {
+                let x = self.halves_combine(c, op, lo, hi);
+                if w2 == w {
+                    mine = Some(x);
+                } else {
+                    self.pre.insert(w2, x);
+                }
+            }
+        }
+        mine
     }
 
     /// `WaveActiveSum` of 64-bit floats (`f64(lo, hi)` in active lanes, `+0.0` elsewhere),
@@ -3294,6 +3392,10 @@ impl<'a> Lower<'a> {
                 let bit = self.boolean(m, at);
                 self.balloting.remove(&lo);
                 let bit = bit?;
+                if let Some(&xy) = self.bit_ballots.get(&(at, bit)) {
+                    self.ballots.insert(lo, xy);
+                    return Ok(if high { xy.1 } else { xy.0 });
+                }
                 let i32t = self.s.t.i32;
                 let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
                 let r = self
@@ -3315,6 +3417,7 @@ impl<'a> Lower<'a> {
                     }
                     xy = self.exchange_halves(at, xy.0);
                 }
+                self.bit_ballots.insert((at, bit), xy);
                 self.ballots.insert(lo, xy);
                 xy
             }
@@ -3927,8 +4030,50 @@ impl<'a> Lower<'a> {
         if !self.bank {
             return pair;
         }
-        let four = self.s.m.i32(4);
-        self.s.m.bin(at, Bin::Add, pair, four)
+        let eight = self.s.m.i32(8);
+        self.s.m.bin(at, Bin::Add, pair, eight)
+    }
+
+    /// [`Self::exchange_halves`] of up to four values behind one barrier: dwords 2k and 2k+1
+    /// of the bank hold the halves' value k.
+    fn exchange_halves_n(&mut self, at: usize, vals: &[V]) -> Vec<(V, V)> {
+        assert!(vals.len() <= 4);
+        let small = self.exchange.as_ref().is_none_or(|e| e.1);
+        if small || self.local || vals.len() == 1 {
+            return vals.iter().map(|&v| self.exchange_halves(at, v)).collect();
+        }
+        if std::env::var_os("VICTORY_EXCHANGE_WHY").is_some() {
+            eprintln!("EXCHANGE {} values at once", vals.len());
+        }
+        let slot = self.exchange.as_ref().map_or(0, |e| e.0);
+        let pair = self.exchange_start(at, slot);
+        let cl = self.console_lane();
+        let five = self.s.m.i32(5);
+        let half = self.s.m.bin(at, Bin::LShr, cl, five);
+        let lds = self.s.lds();
+        for (k, &v) in vals.iter().enumerate() {
+            let kk = self.s.m.i32(2 * k as u32);
+            let base = self.s.m.bin(at, Bin::Add, pair, kk);
+            let i = self.s.m.bin(at, Bin::Add, base, half);
+            let ptr = self.s.m.element(at, lds, i);
+            self.s.m.store(at, ptr, v);
+        }
+        self.group_sync(at);
+        let mut out = Vec::with_capacity(vals.len());
+        for k in 0..vals.len() as u32 {
+            let mut read = |d: u32| {
+                let kk = self.s.m.i32(d);
+                let i = self.s.m.bin(at, Bin::Add, pair, kk);
+                let ptr = self.s.m.element(at, lds, i);
+                self.s.m.load(at, ptr)
+            };
+            let lo = read(2 * k);
+            let hi = read(2 * k + 1);
+            out.push((lo, hi));
+        }
+        // the dwords are written again only after every thread read them
+        self.owed = Some(at);
+        out
     }
 
     /// `exchange`: each host wave gives `mine` (the same in all its lanes) for its half; both get
@@ -4067,8 +4212,8 @@ impl<'a> Lower<'a> {
         let thread = self.console_thread();
         let six = self.s.m.i32(6);
         let wave = self.s.m.bin(e, Bin::LShr, thread, six);
-        let three = self.s.m.i32(3);
-        let twice = self.s.m.bin(e, Bin::Shl, wave, three);
+        let four = self.s.m.i32(4);
+        let twice = self.s.m.bin(e, Bin::Shl, wave, four);
         let base = self.s.m.i32(slot);
         let v = self.s.m.bin(e, Bin::Add, base, twice);
         self.pair = Some(v);
