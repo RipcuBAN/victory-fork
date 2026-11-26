@@ -3759,7 +3759,7 @@ fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Op
                         // buffer of its own, four a frame, 43 to 60 ms a
                         // frame) and neither side had other bytes after
                         // one. A copy INTO such a range still waits.
-                        if !touches(written, dst, dst + len) && fill_ahead::on() {
+                        if !touches(written, dst, dst + len) && fill_ahead::on_for(src, len) {
                             if count {
                                 fill_ahead::read(src, len);
                             }
@@ -3777,7 +3777,7 @@ fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Op
                     if touches(written, src, src + len) {
                         // Not waited for, and checked when the flights land
                         // (`fill_ahead`).
-                        if fill_ahead::on() {
+                        if fill_ahead::on_for(src, len) {
                             if count {
                                 fill_ahead::read(src, len);
                             }
@@ -3831,7 +3831,7 @@ fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Op
 /// there, over every fill that read ahead of them) and from then on fills
 /// wait as before. `VICTORY_FILL_WAIT=1`: they wait from the start.
 mod fill_ahead {
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
     use std::sync::{Mutex, OnceLock};
 
@@ -3842,8 +3842,35 @@ mod fill_ahead {
     /// every present that waits).
     const KEEP: u64 = 16;
 
-    /// A flight changed bytes a fill had read ahead of it: fills wait.
+    /// A flight changed bytes a fill had read ahead of it: fills wait (only with
+    /// `VICTORY_FILL_MISS=all`; else [`MISSED`]).
     static WAIT: AtomicBool = AtomicBool::new(false);
+    /// The 64 KiB pieces where a fill read bytes a flight then changed: the fills and copies
+    /// that read there wait for flights from then on, the others still read ahead. (Run n2:
+    /// one such fill, of a 2 KiB buffer the newly running particle or reflection computes
+    /// write, and then every fill that read where any flight may write waited: 83.7 ms a
+    /// frame of the submitting thread standing still.)
+    static MISSED: Mutex<Option<HashSet<usize>>> = Mutex::new(None);
+    static ANY_MISSED: AtomicBool = AtomicBool::new(false);
+
+    /// Whether a fill or copy reading `len` bytes at `src` reads ahead of flights (else it
+    /// waits for them).
+    pub(super) fn on_for(src: usize, len: usize) -> bool {
+        if !on() {
+            return false;
+        }
+        if len == 0 || !ANY_MISSED.load(Relaxed) {
+            return true;
+        }
+        let missed = MISSED.lock().unwrap_or_else(|e| e.into_inner());
+        missed.as_ref().is_none_or(|set| !(src / PIECE..=(src + len - 1) / PIECE).any(|piece| set.contains(&piece)))
+    }
+
+    /// `VICTORY_FILL_MISS=all`: after one miss every fill waits again, as before.
+    fn miss_all() -> bool {
+        static ALL: OnceLock<bool> = OnceLock::new();
+        *ALL.get_or_init(|| std::env::var_os("VICTORY_FILL_MISS").is_some_and(|v| v == "all"))
+    }
     /// Since the last frame line: fills that read ahead; landings' writes
     /// that touched one's piece. Since the start: fills that read bytes a
     /// flight then changed.
@@ -3932,6 +3959,28 @@ mod fill_ahead {
             }
             let n = COUNT[2].fetch_add(1, Relaxed) + 1;
             let first = now.iter().zip(&new[a - at..b - at]).position(|(x, y)| x != y).unwrap_or(0);
+            if !miss_all() {
+                let fresh = {
+                    let mut missed = MISSED.lock().unwrap_or_else(|e| e.into_inner());
+                    let set = missed.get_or_insert_with(HashSet::new);
+                    let mut fresh = false;
+                    for piece in from / PIECE..=(to - 1) / PIECE {
+                        fresh |= set.insert(piece);
+                    }
+                    fresh
+                };
+                ANY_MISSED.store(true, Relaxed);
+                if fresh && n <= 16 {
+                    tracing::warn!(
+                        "a fill of upload memory read {} bytes at {from:#x} in frame {read_in} ahead of a flight whose shaders \
+                         changed them (first at {:#x}, landed in frame {frame}): the lists of that submission drew with the bytes \
+                         from before. Fills and copies that read those 64 KiB wait for flights from here on ({n} such fills)",
+                        to - from,
+                        a + first
+                    );
+                }
+                return;
+            }
             if !WAIT.swap(true, Relaxed) {
                 tracing::warn!(
                     "a fill of upload memory read {} bytes at {from:#x} in frame {read_in} ahead of a flight whose shaders changed \
@@ -3969,7 +4018,14 @@ mod fill_ahead {
             ahead as f64 / frames,
             looked as f64 / frames,
             COUNT[2].load(Relaxed),
-            if WAIT.load(Relaxed) { " (fills wait again)" } else { "" }
+            if WAIT.load(Relaxed) {
+                " (fills wait again)".to_owned()
+            } else if ANY_MISSED.load(Relaxed) {
+                let missed = MISSED.lock().unwrap_or_else(|e| e.into_inner());
+                format!(" ({} pieces of 64 KiB wait again)", missed.as_ref().map_or(0, |m| m.len()))
+            } else {
+                String::new()
+            }
         );
     }
 }
