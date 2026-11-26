@@ -293,6 +293,15 @@ struct Lower<'a> {
     last_barrier: Option<(usize, usize, u32)>,
     /// Group barriers this lowering made (the title's and ours).
     barriers: u64,
+    /// With `with_pair_barriers`: the first of the console waves' three dwords (meetings, the
+    /// lower half's live lanes, the upper half's).
+    pair_base: Option<u32>,
+    /// This thread's console wave's meeting count, its half's live lanes, the other half's
+    /// (made in the entry block).
+    pair_ptrs: Option<(V, V, V)>,
+    /// Each pair meeting: (block, its instruction count then, the meeting's first block, the
+    /// block the rest of `block` goes on in), split at the end ([`Self::pair_sync`]).
+    splits: Vec<(usize, usize, usize, usize)>,
     /// Console lanes 0 and 32 of a VGPR value, once a `v_readlane_b32` of one of them took
     /// both through LDS (see the readlane lowering).
     lane_pairs: HashMap<Value, (V, V)>,
@@ -1079,6 +1088,21 @@ pub(super) fn with_first_half_pairs<R>(translate: impl FnOnce() -> R) -> R {
     result
 }
 
+thread_local! {
+    static PAIR_BARRIERS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `translate` with the two host waves of each console wave meeting by themselves, not with
+/// the whole thread group ([`Lower::pair_sync`]): for groups of several console waves whose
+/// branches are taken wave-wide (`widen`), where a group barrier would wait for console waves
+/// that took the other way.
+pub(super) fn with_pair_barriers<R>(translate: impl FnOnce() -> R) -> R {
+    let before = PAIR_BARRIERS.replace(true);
+    let result = translate();
+    PAIR_BARRIERS.set(before);
+    result
+}
+
 /// `VICTORY_WAVE_RACY_LDS=1`: see where it is read in the wave choice.
 fn racy_lds() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -1321,6 +1345,8 @@ impl<'a> Lower<'a> {
         let mut exchange: Option<(u32, bool, Vec<bool>)> = None;
         // a console wave64 program in host waves of 32: the LDS dword of `wave_base`'s counter
         let mut halves: Option<u32> = None;
+        // with `with_pair_barriers`: three dwords a console wave (`Lower::pair_sync`)
+        let mut pair_base: Option<u32> = None;
         if let StageIo::Cs(cs) = x.native.io {
             s.threads = Some(cs.threads);
             s.lds_dwords = cs.lds_bytes() / 4;
@@ -1460,6 +1486,11 @@ impl<'a> Lower<'a> {
                 // console threads go to host waves in the order the waves take them (`wave_base`)
                 halves = Some(s.lds_dwords);
                 s.lds_dwords += 1;
+                let group = cs.threads.iter().product::<u32>();
+                if PAIR_BARRIERS.get() && group > 64 && group.is_multiple_of(64) {
+                    pair_base = Some(s.lds_dwords);
+                    s.lds_dwords += 3 * (group / 64);
+                }
             }
             if console_lanes || one_wave && s.lds_dwords > 0 {
                 s.wave_size = Some(wave);
@@ -1628,6 +1659,9 @@ impl<'a> Lower<'a> {
             bit_ballots: HashMap::new(),
             last_barrier: None,
             barriers: 0,
+            pair_base,
+            pair_ptrs: None,
+            splits: Vec::new(),
             lane_pairs: HashMap::new(),
             halves,
             wave_base: None,
@@ -2399,6 +2433,7 @@ impl<'a> Lower<'a> {
             self.mesh_prologue(mesh).map_err(|w| unsupported(0, w))?;
             self.block[order[0]] = Some(self.cur);
         }
+        self.pair_start();
         for &b in &order {
             self.cur = self.block[b].expect("reachable");
             self.cur_ir = b;
@@ -2451,6 +2486,12 @@ impl<'a> Lower<'a> {
         self.fill_phis()?;
         if let Some(b) = self.owed.take() {
             self.group_sync(b);
+        }
+        // the pair meetings' loops go in, the last of a block first
+        let mut splits = std::mem::take(&mut self.splits);
+        splits.sort_by_key(|&(b, pos, ..)| (b, std::cmp::Reverse(pos)));
+        for (b, pos, head, exit) in splits {
+            self.s.m.split(b, pos, head, exit);
         }
         LAST_BARRIERS.with(|c| c.set(self.barriers));
         let user_data = self.user_reads.values().copied().collect();
@@ -4041,11 +4082,132 @@ impl<'a> Lower<'a> {
             return;
         }
         self.paid(block, mode);
+        if self.pair_base.is_some() && block != self.s.entry && mode & 9 == 9 {
+            self.pair_sync(block);
+            self.last_barrier = Some((block, self.s.m.body_len(block), mode));
+            self.barriers += 1;
+            return;
+        }
         let k = self.s.m.i32(mode);
         let void = self.s.t.void;
         self.s.op(block, "barrier", Attr::NoDuplicate, void, 80, &[k]);
         self.last_barrier = Some((block, self.s.m.body_len(block), mode));
         self.barriers += 1;
+    }
+
+    /// The LDS dwords of this thread's console wave for [`Self::pair_sync`]: its meeting
+    /// count, its half's live lanes, the other half's.
+    fn pair_ptrs(&mut self) -> (V, V, V) {
+        if let Some(p) = self.pair_ptrs {
+            return p;
+        }
+        let e = self.s.entry;
+        let base = self.pair_base.unwrap_or(0);
+        let thread = self.console_thread();
+        let six = self.s.m.i32(6);
+        let wave = self.s.m.bin(e, Bin::LShr, thread, six);
+        let one = self.s.m.i32(1);
+        let twice = self.s.m.bin(e, Bin::Shl, wave, one);
+        let thrice = self.s.m.bin(e, Bin::Add, twice, wave);
+        let b = self.s.m.i32(base);
+        let at = self.s.m.bin(e, Bin::Add, b, thrice);
+        let cl = self.console_lane();
+        let five = self.s.m.i32(5);
+        let half = self.s.m.bin(e, Bin::LShr, cl, five);
+        let lives = self.s.m.bin(e, Bin::Add, at, one);
+        let mine = self.s.m.bin(e, Bin::Add, lives, half);
+        let other = self.s.m.bin(e, Bin::Xor, half, one);
+        let theirs = self.s.m.bin(e, Bin::Add, lives, other);
+        let lds = self.s.lds();
+        let p = (
+            self.s.m.element(e, lds, at),
+            self.s.m.element(e, lds, mine),
+            self.s.m.element(e, lds, theirs),
+        );
+        self.pair_ptrs = Some(p);
+        p
+    }
+
+    /// Before anything else in the entry block: each console wave's meeting count at 0 and
+    /// its halves' live lanes at 32, then a group barrier (every thread gets there).
+    fn pair_start(&mut self) {
+        if self.pair_base.is_none() {
+            return;
+        }
+        let e = self.s.entry;
+        let (count, mine, theirs) = self.pair_ptrs();
+        let zero = self.s.m.i32(0);
+        let k32 = self.s.m.i32(32);
+        self.s.m.store(e, count, zero);
+        self.s.m.store(e, mine, k32);
+        self.s.m.store(e, theirs, k32);
+        let mode = self.s.m.i32(9);
+        let void = self.s.t.void;
+        self.s.op(e, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+    }
+
+    /// A lane leaves the program in `block`: one live lane fewer in its half, so the other half
+    /// does not wait for it at a meeting ([`Self::pair_sync`]).
+    fn pair_leave(&mut self, block: usize) {
+        if self.pair_base.is_none() {
+            return;
+        }
+        let (_, mine, _) = self.pair_ptrs();
+        let fence = self.s.m.i32(8);
+        let void = self.s.t.void;
+        self.s.op(block, "barrier", Attr::NoDuplicate, void, 80, &[fence]);
+        let one = self.s.m.i32(1);
+        let _ = self.s.m.atomic(block, Rmw::Sub, mine, one);
+    }
+
+    /// The two host waves of this thread's console wave meet at the end of `block` (what one
+    /// wrote to LDS before is seen by the other after), without the rest of the group: the
+    /// first lane of each counts its arrival on the console wave's dword, then the wave waits
+    /// until both of this meeting's arrivals are there, the other half has no live lane left,
+    /// or 65,536 looks went by (a wave that never comes cannot hang the card). Its loop goes
+    /// in when the lowering is done (`splits`), so code made in `block` after this call runs
+    /// after the meeting.
+    fn pair_sync(&mut self, block: usize) {
+        let (count, _, theirs) = self.pair_ptrs();
+        self.s.flags |= flags::WAVE_OPS;
+        let (i32t, i1t, void) = (self.s.t.i32, self.s.t.i1, self.s.t.void);
+        let head = self.s.m.new_block();
+        let inc = self.s.m.new_block();
+        let join = self.s.m.new_block();
+        let spin = self.s.m.new_block();
+        let exit = self.s.m.new_block();
+        self.splits.push((block, self.s.m.body_len(block), head, exit));
+        let fence = self.s.m.i32(8);
+        self.s.op(head, "barrier", Attr::NoDuplicate, void, 80, &[fence]);
+        let first = self.s.op(head, "waveIsFirstLane", Attr::NoUnwind, i1t, 110, &[]);
+        self.s.m.terminate(head, Term::CondBr(first, inc, join));
+        let one = self.s.m.i32(1);
+        let came = self.s.m.atomic(inc, Rmw::Add, count, one);
+        self.s.m.terminate(inc, Term::Br(join));
+        let zero = self.s.m.i32(0);
+        let old = self.s.m.phi(join, i32t);
+        self.s.m.set_phi(old, vec![(came, inc), (zero, head)]);
+        let old = self.s.op(join, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[old]);
+        let even = self.s.m.i32(!1);
+        let meeting = self.s.m.bin(join, Bin::And, old, even);
+        let two = self.s.m.i32(2);
+        let target = self.s.m.bin(join, Bin::Add, meeting, two);
+        self.s.m.terminate(join, Term::Br(spin));
+        let looks = self.s.m.phi(spin, i32t);
+        let now = self.s.m.atomic(spin, Rmw::Or, count, zero);
+        let now = self.s.op(spin, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[now]);
+        let met = self.s.m.cmp(spin, pred::IUGE, now, target);
+        let live = self.s.m.atomic(spin, Rmw::Or, theirs, zero);
+        let live = self.s.op(spin, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[live]);
+        let gone = self.s.m.cmp(spin, pred::EQ, live, zero);
+        let more = self.s.m.bin(spin, Bin::Add, looks, one);
+        let most = self.s.m.i32(1 << 16);
+        let tired = self.s.m.cmp(spin, pred::IUGE, more, most);
+        let done = self.s.m.bin(spin, Bin::Or, met, gone);
+        let done = self.s.m.bin(spin, Bin::Or, done, tired);
+        self.s.m.set_phi(looks, vec![(zero, join), (more, spin)]);
+        self.s.m.terminate(spin, Term::CondBr(done, exit, spin));
+        self.s.op(exit, "barrier", Attr::NoDuplicate, void, 80, &[fence]);
     }
 
     /// A barrier of `mode` (DXIL bits) goes at the end of `block`: with the group wait and the
@@ -11791,6 +11953,8 @@ impl<'a> Lower<'a> {
                 Term::CondBr(cond, t, f)
             }
             LaneExit::End => {
+                let c = self.cur;
+                self.pair_leave(c);
                 if self.s.pixel && !self.exported[b] && !self.has_done_export(b) {
                     // A lane leaving without its final export was killed.
                     let t = self.s.m.bool(true);
@@ -11864,6 +12028,7 @@ impl<'a> Lower<'a> {
             self.s
                 .op(a, "discard", Attr::NoUnwind, self.s.t.void, 82, &[t]);
         }
+        self.pair_leave(a);
         self.s.m.terminate(a, Term::Ret);
         self.abort = Some(a);
         a

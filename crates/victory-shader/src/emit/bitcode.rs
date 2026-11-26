@@ -408,6 +408,27 @@ impl Module {
         }
     }
 
+    /// Splits `at` at its instruction `pos`: the instructions from there on and its terminator
+    /// go to `rest` (after what `rest` holds), and `at` ends in a jump to `to`. Every phi's
+    /// edge from `at` comes from `rest` now. (The layout follows the branches, so `to`'s blocks
+    /// and `rest` come between `at` and its old successors.)
+    pub fn split(&mut self, at: usize, pos: usize, to: usize, rest: usize) {
+        let pos = pos.min(self.blocks[at].body.len());
+        let moved = self.blocks[at].body.split_off(pos);
+        self.blocks[rest].body.extend(moved);
+        self.blocks[rest].term = self.blocks[at].term.take();
+        self.blocks[at].term = Some(Term::Br(to));
+        for inst in &mut self.insts {
+            if let Op::Phi(incoming) = &mut inst.op {
+                for edge in incoming.iter_mut() {
+                    if edge.1 == at {
+                        edge.1 = rest;
+                    }
+                }
+            }
+        }
+    }
+
     /// How many instructions `block` holds (where the next one there goes).
     pub fn body_len(&self, block: usize) -> usize {
         self.blocks[block].body.len()

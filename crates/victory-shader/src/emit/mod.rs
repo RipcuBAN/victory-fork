@@ -688,10 +688,19 @@ fn widen(
         offset: 0,
         what: "wave-wide branches in a thread group of several console waves",
     };
+    // Several console waves in a group: their two host waves each meet by themselves
+    // (`lower::with_pair_barriers`; `VICTORY_WAVE_PAIR=0`: not tried, as before).
+    let mut pairs = false;
     match native.io {
         // (a program whose waves are the host's meets no one: no barrier, any group)
         crate::native::StageIo::Cs(_) if !(native.wave64 && lower::host_max_wave() == 32) => {}
         crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64 => {}
+        crate::native::StageIo::Cs(cs)
+            if cs.threads.iter().product::<u32>().is_multiple_of(64)
+                && std::env::var_os("VICTORY_WAVE_PAIR").is_none_or(|v| v != "0") =>
+        {
+            pairs = true;
+        }
         crate::native::StageIo::Cs(cs) => {
             if why {
                 eprintln!("WAVE64-WIDE not tried: thread groups of {:?}", cs.threads);
@@ -706,7 +715,11 @@ fn widen(
         let io = io::raise(p, native)?;
         let res = resource::track(p, &native.layout, native.stage, Some(&st))?;
         lower::take_needs();
-        let r = emit_program(c, native, p, &st, &io, &res);
+        let r = if pairs {
+            lower::with_pair_barriers(|| emit_program(c, native, p, &st, &io, &res))
+        } else {
+            emit_program(c, native, p, &st, &io, &res)
+        };
         let needs = lower::take_needs();
         // (or translated for 64-lane waves still: shared memory read and written where not
         // every lane runs, whose blocks the lowering names too)
