@@ -221,6 +221,17 @@ extern "system" fn release(this: This) -> u32 {
 /// function table is ours): the device methods 0x1c8 / 0x218 name one by
 /// pointer in a description of the title's. The table word is read through
 /// the kernel first, so a pointer that is not one of ours is never touched.
+/// Whether `this`, a word out of title memory, is a root signature of ours (its first word is
+/// read through the fault-safe reader, since the address may be anything).
+#[cfg(windows)]
+pub(crate) fn is_ours(this: This) -> bool {
+    let mut table = [0u8; size_of::<usize>()];
+    !this.is_null()
+        && this.is_aligned()
+        && crate::host::read_into(this.cast(), &mut table)
+        && usize::from_ne_bytes(table) == FUNCTIONS.0.as_ptr() as usize
+}
+
 #[cfg(windows)]
 pub(crate) fn blob(this: This) -> Option<Vec<u8>> {
     let mut first = [0u8; 8];

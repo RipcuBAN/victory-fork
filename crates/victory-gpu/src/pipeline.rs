@@ -102,6 +102,11 @@ pub(crate) fn kept() -> [u64; 7] {
 }
 
 /// The shared container for `bytes`.
+/// The shared container for `bytes` (a container put together from loose pieces, [`pieces`]).
+fn shader_of(stage: &'static str, bytes: std::borrow::Cow<[u8]>) -> Arc<Shader> {
+    shader(stage, &bytes)
+}
+
 fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
     let full = blake3::hash(bytes);
     let mut shaders = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
@@ -878,6 +883,8 @@ static FUNCTIONS: Table<24> = {
 
 #[cfg(windows)]
 pub(crate) mod host;
+#[cfg(windows)]
+pub(crate) mod pieces;
 #[cfg(windows)]
 mod library;
 

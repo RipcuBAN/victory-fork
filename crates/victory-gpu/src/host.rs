@@ -9859,6 +9859,30 @@ fn read_pieces(src: *const u8, dst: *mut u8, len: usize) {
 
 /// Reads title memory at `src` into `dst`; false if a page of it is not
 /// readable.
+/// Reads what is there of the `dst.len()` bytes of title memory at `src`, zeros for the rest;
+/// returns how many bytes were there (whole at once, else by 4 KiB pieces through
+/// [`read_into`]). For pipelines from pieces (`pipeline::pieces`).
+pub(crate) fn read_there(src: *const u8, dst: &mut [u8]) -> usize {
+    if read_into(src, dst) {
+        return dst.len();
+    }
+    let mut got = 0;
+    let start = src as usize;
+    let mut at = 0;
+    while at < dst.len() {
+        let end = ((start + at) / 4096 + 1) * 4096 - start;
+        let end = end.min(dst.len());
+        let piece = &mut dst[at..end];
+        if read_into((start + at) as *const u8, piece) {
+            got += piece.len();
+        } else {
+            piece.fill(0);
+        }
+        at = end;
+    }
+    got
+}
+
 pub(crate) fn read_into(src: *const u8, dst: &mut [u8]) -> bool {
     #[cfg(feature = "diagnostics")]
     crate::backreads::touched(src as usize, dst.len(), false);

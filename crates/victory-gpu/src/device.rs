@@ -369,6 +369,29 @@ extern "system" fn unknown_pipeline<const SLOT: usize>(
         // SAFETY: the title's out pointer (a local of its own).
         unsafe { *out = std::ptr::null() };
     }
+    // `VICTORY_PIPELINE_PIECES=1`: 0x1c8 makes the graphics pipeline from the loose pieces the
+    // description names (`pipeline::pieces`, from trustno1-coder/VIctory-NVIDIA #18); one it
+    // does not understand well enough to draw right is refused with its reason (logged once
+    // a reason) and answered as before.
+    #[cfg(windows)]
+    if SLOT == 0x1c8 {
+        use std::sync::{Mutex, OnceLock};
+        static PIECES: OnceLock<bool> = OnceLock::new();
+        if *PIECES.get_or_init(|| std::env::var("VICTORY_PIPELINE_PIECES").is_ok_and(|v| v == "1")) {
+            match crate::pipeline::pieces::graphics(desc, _iid, out) {
+                Ok(answer) => return answer,
+                Err(why) => {
+                    static REFUSED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+                    let why = format!("{why:?}");
+                    let mut refused = REFUSED.lock().unwrap_or_else(|e| e.into_inner());
+                    if refused.len() < 64 && !refused.contains(&why) {
+                        tracing::warn!(slot = "0x1c8", calls, "a pipeline is not made from its pieces: {why} (once a reason)");
+                        refused.push(why);
+                    }
+                }
+            }
+        }
+    }
     if calls <= 4 || calls.is_power_of_two() {
         // Sixteen 64-bit words at `at`, read through the kernel: neither
         // pointer is known to be mapped.
