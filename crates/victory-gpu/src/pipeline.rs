@@ -147,7 +147,12 @@ impl Shader {
     #[cfg(test)]
     pub(crate) fn programs(&self) -> Result<Vec<victory_shader::NativeProgram>, victory_shader::ShaderError> {
         let c = victory_shader::Container::parse(&self.container)?;
-        victory_shader::native_programs(&c)
+        let part = c
+            .part(victory_shader::FourCC::DXIL)
+            .or_else(|| c.part(victory_shader::FourCC::ACCC))
+            .or_else(|| c.part(victory_shader::FourCC::PIECES))
+            .ok_or(victory_shader::ShaderError::Malformed("no DXIL, ACCC, or PIECES part"))?;
+        victory_shader::native_programs(part.data)
     }
 
     /// The translation, made on first use; a shader that does not
