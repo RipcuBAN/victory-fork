@@ -294,9 +294,10 @@ pub(crate) fn sync_heaps() {
             let mut r: Vec<(usize, usize)> = crate::port_descriptors::take(start)
                 .unwrap_or_default()
                 .into_iter()
-                .map(|(first, n)| {
-                    let from = start as usize + first as usize * step as usize;
-                    (from, (from + n as usize * step as usize).min(looked_end))
+                .filter_map(|(first, n)| {
+                    let from = (start as usize).saturating_add(first as usize * step as usize);
+                    let to = from.saturating_add(n as usize * step as usize).min(looked_end);
+                    (from < to).then_some((from, to))
                 })
                 .collect();
             if crate::port_descriptors::ask_due(frame) {
@@ -306,7 +307,11 @@ pub(crate) fn sync_heaps() {
                 crate::port_descriptors::asked(&taken);
             }
             for page in crate::port_descriptors::to_check(frame) {
-                r.push((page.max(start as usize), (page + crate::watch::PAGE).min(looked_end)));
+                let from = page.max(start as usize);
+                let to = (page + crate::watch::PAGE).min(looked_end);
+                if from < to {
+                    r.push((from, to));
+                }
             }
             r
         } else {
@@ -324,10 +329,17 @@ pub(crate) fn sync_heaps() {
             retries.include_due(frame, start as usize, looked_end, &mut ranges);
         }
         for (range_from, range_end) in ranges {
+            if range_from >= range_end {
+                continue;
+            }
             let mut page = range_from & !(crate::watch::PAGE - 1);
             while page < range_end {
                 let from = page.max(range_from);
                 let to = (page + crate::watch::PAGE).min(range_end);
+                if from >= to {
+                    page += crate::watch::PAGE;
+                    continue;
+                }
                 // The page's records are read through the kernel, into a
                 // copy: a page the title unmaps meanwhile fails the read
                 // where 2,048 reads in place would fault.

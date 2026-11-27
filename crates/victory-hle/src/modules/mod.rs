@@ -29,6 +29,8 @@ pub mod media;
 pub mod net;
 pub mod speech;
 pub mod storage;
+#[cfg(windows)]
+pub mod wasapi;
 pub mod xasync;
 pub mod xg;
 pub mod xgame;
@@ -67,6 +69,8 @@ pub(crate) fn all() -> Vec<HleModule> {
     all.push(lifecycle::module());
     #[cfg(windows)]
     all.push(net::module());
+    #[cfg(windows)]
+    all.push(wasapi::module());
     #[cfg(windows)]
     all.push(xmem::module());
     #[cfg(windows)]
