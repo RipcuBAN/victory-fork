@@ -92,6 +92,10 @@ fn build() -> [u8; 32] {
     if let Some(value) = std::env::var_os("VICTORY_WAVE_PAIRS_ONLY") {
         h.update(value.as_encoded_bytes());
     }
+    h.update(b"\0VICTORY_THREAD_TICKET=");
+    if let Some(value) = std::env::var_os("VICTORY_THREAD_TICKET") {
+        h.update(value.as_encoded_bytes());
+    }
     h.update(include_bytes!("shader_cache.rs"));
     *h.finalize().as_bytes()
 }
