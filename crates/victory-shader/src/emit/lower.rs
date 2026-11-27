@@ -4193,20 +4193,30 @@ impl<'a> Lower<'a> {
         let two = self.s.m.i32(2);
         let target = self.s.m.bin(join, Bin::Add, meeting, two);
         self.s.m.terminate(join, Term::Br(spin));
+        // the first lane alone looks (32 atomics on one dword a look were the meeting's cost:
+        // run n10, vfx_triangleClip DefragHeap 16.6 ms a frame), the wave takes its answer
+        let poll = self.s.m.new_block();
+        let tail = self.s.m.new_block();
         let looks = self.s.m.phi(spin, i32t);
-        let now = self.s.m.atomic(spin, Rmw::Or, count, zero);
-        let now = self.s.op(spin, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[now]);
-        let met = self.s.m.cmp(spin, pred::IUGE, now, target);
-        let live = self.s.m.atomic(spin, Rmw::Or, theirs, zero);
-        let live = self.s.op(spin, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[live]);
-        let gone = self.s.m.cmp(spin, pred::EQ, live, zero);
-        let more = self.s.m.bin(spin, Bin::Add, looks, one);
+        self.s.m.terminate(spin, Term::CondBr(first, poll, tail));
+        let seen = self.s.m.atomic(poll, Rmw::Or, count, zero);
+        let left = self.s.m.atomic(poll, Rmw::Or, theirs, zero);
+        self.s.m.terminate(poll, Term::Br(tail));
+        let now = self.s.m.phi(tail, i32t);
+        self.s.m.set_phi(now, vec![(seen, poll), (zero, spin)]);
+        let live = self.s.m.phi(tail, i32t);
+        self.s.m.set_phi(live, vec![(left, poll), (zero, spin)]);
+        let now = self.s.op(tail, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[now]);
+        let met = self.s.m.cmp(tail, pred::IUGE, now, target);
+        let live = self.s.op(tail, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[live]);
+        let gone = self.s.m.cmp(tail, pred::EQ, live, zero);
+        let more = self.s.m.bin(tail, Bin::Add, looks, one);
         let most = self.s.m.i32(1 << 16);
-        let tired = self.s.m.cmp(spin, pred::IUGE, more, most);
-        let done = self.s.m.bin(spin, Bin::Or, met, gone);
-        let done = self.s.m.bin(spin, Bin::Or, done, tired);
-        self.s.m.set_phi(looks, vec![(zero, join), (more, spin)]);
-        self.s.m.terminate(spin, Term::CondBr(done, exit, spin));
+        let tired = self.s.m.cmp(tail, pred::IUGE, more, most);
+        let done = self.s.m.bin(tail, Bin::Or, met, gone);
+        let done = self.s.m.bin(tail, Bin::Or, done, tired);
+        self.s.m.set_phi(looks, vec![(zero, join), (more, tail)]);
+        self.s.m.terminate(tail, Term::CondBr(done, exit, spin));
         self.s.op(exit, "barrier", Attr::NoDuplicate, void, 80, &[fence]);
     }
 
