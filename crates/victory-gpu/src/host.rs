@@ -3038,6 +3038,9 @@ struct Deferred {
     /// Destination, source, bytes.
     copies: Vec<Step>,
     uploads: Vec<ID3D12Resource>,
+    /// [`HostList::card_constant`]'s device-local buffer: it, its GPU address, bytes used, and
+    /// whether it is in the constant-buffer state (else in the copy one).
+    card_consts: Option<(ID3D12Resource, u64, u64, bool)>,
     /// The bytes of `uploads` (counted in [`ALIVE`] while they are held).
     upload_bytes: u64,
     /// Host objects the list's commands name (pipelines, root signatures,
@@ -4057,8 +4060,7 @@ static CARD_COPIES: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atom
 /// then waited for the flights instead: median 138 ms against 120 without. Upgrade: such
 /// constants filled on the card, from the card's copy.
 pub(crate) fn card_copy(list: &HostList, dst: u64, src: u64, len: u64) -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    if len == 0 || !*ON.get_or_init(|| std::env::var_os("VICTORY_CARD_COPY").is_some_and(|v| v == "1")) {
+    if len == 0 || !card_copy_on() {
         return false;
     }
     let (Some(from), Some(to)) = (crate::shadow::find(src, len), crate::shadow::find(dst, len)) else {
@@ -4092,12 +4094,108 @@ pub(crate) fn card_copy(list: &HostList, dst: u64, src: u64, len: u64) -> bool {
     }
     CARD_COPIES[0].fetch_add(1, Ordering::Relaxed);
     CARD_COPIES[1].fetch_add(len, Ordering::Relaxed);
+    CARD_WRITTEN.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(to.id());
     true
+}
+
+fn card_copy_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_COPY").is_some_and(|v| v == "1"))
+}
+
+/// The host copies (by [`crate::shadow::Shadow::id`]) [`card_copy`] has written on the card:
+/// their constants are made on the card too ([`HostList::card_constant`]).
+static CARD_WRITTEN: Mutex<Option<std::collections::HashSet<u64>>> = Mutex::new(None);
+
+/// Constants made on the card since the frame line: count, bytes.
+static CARD_CONSTANTS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+impl HostList {
+    /// With `VICTORY_CARD_COPY=1`: the host GPU address of `len` bytes of constants at title
+    /// `address`, copied on the card in the list's order from the host copy in the card's
+    /// memory, where shaders of flights or the list's own card copies write them (a fill of
+    /// upload memory would wait for those flights to land: run n7). A device-local buffer of
+    /// its own, in the constant-buffer state, until the list is reset. None: fill as before.
+    pub(crate) fn card_constant(&self, address: u64, len: u64) -> Option<u64> {
+        if len == 0 || !card_copy_on() {
+            return None;
+        }
+        let shadow = crate::shadow::find(address, len)?;
+        if !shadow.carded() || shadow.left(address) < len {
+            return None;
+        }
+        let written = CARD_WRITTEN
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert_with(Default::default)
+            .contains(&shadow.id());
+        // only the copies our own card copies wrote: by flights' writes alone (any copy the
+        // shaders write) run n8 made 1,220 a frame, a buffer each, at 246 ms a frame
+        if !written {
+            return None;
+        }
+        const CHUNK: u64 = 1 << 16;
+        let size = len.next_multiple_of(256);
+        if size > CHUNK {
+            return None;
+        }
+        // a slice of the list's buffer, a new one when it is full
+        let (buffer, base, at, constant) = {
+            let mut d = self.deferred();
+            let fits = d.card_consts.as_ref().is_some_and(|c| c.2 + size <= CHUNK);
+            if !fits {
+                let buffer = host()?.uav_buffer(CHUNK)?;
+                // SAFETY: a live buffer.
+                let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+                d.hold_upload(buffer.clone(), CHUNK);
+                d.card_consts = Some((buffer, gpu, 0, false));
+            }
+            let c = d.card_consts.as_mut()?;
+            let at = c.2;
+            c.2 += size;
+            let constant = c.3;
+            c.3 = true;
+            (c.0.clone(), c.1, at, constant)
+        };
+        shadow.refresh(self, address, len);
+        let uav = D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                    pResource: std::mem::ManuallyDrop::new(None),
+                }),
+            },
+        };
+        // SAFETY: an open list recorded by this thread; the new buffer is held by the list
+        // until its reset, the host copy lives as long as the copy does.
+        unsafe {
+            if constant {
+                // (draws before read other slices of it: they ran by this barrier)
+                self.list.ResourceBarrier(&[transition(&buffer, D3D12_RESOURCE_STATES(0x1), D3D12_RESOURCE_STATES(0x400))]);
+            }
+            self.list.ResourceBarrier(&[uav]);
+            self.list.CopyBufferRegion(&buffer, at, &shadow.buffer, shadow.offset(address), len);
+            self.list.ResourceBarrier(&[transition(&buffer, D3D12_RESOURCE_STATES(0x400), D3D12_RESOURCE_STATES(0x1))]);
+        }
+        let gpu = base + at;
+        CARD_CONSTANTS[0].fetch_add(1, Ordering::Relaxed);
+        CARD_CONSTANTS[1].fetch_add(len, Ordering::Relaxed);
+        Some(gpu)
+    }
 }
 
 /// With the frame line: [`card_copy`]'s copies.
 fn card_copy_line(frames: f64) {
     let [n, bytes] = [0, 1].map(|i| CARD_COPIES[i].swap(0, Ordering::Relaxed));
+    let [cn, cbytes] = [0, 1].map(|i| CARD_CONSTANTS[i].swap(0, Ordering::Relaxed));
+    if cn > 0 {
+        tracing::info!(
+            "constants made on the card from GPU-written copies (VICTORY_CARD_COPY): {:.1} per frame, {:.1} KB",
+            cn as f64 / frames,
+            cbytes as f64 / 1024.0 / frames
+        );
+    }
     if n > 0 {
         tracing::info!(
             "title buffer copies done on the card (VICTORY_CARD_COPY): {:.1} per frame, {:.1} KB",

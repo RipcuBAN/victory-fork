@@ -1091,6 +1091,9 @@ fn root_view(list: &HostList, address: u64, srv: bool) -> Option<u64> {
         shadow.refresh(list, address, len);
         return Some(gpu);
     }
+    if let Some(gpu) = list.card_constant(address, len) {
+        return Some(gpu);
+    }
     if crate::host::list_reuse() {
         return list.fill_scratch(address as *const u8, len);
     }
@@ -3997,11 +4000,16 @@ impl State {
                 let used = entries.iter().find(|u| u.table_offset_dwords / 8 == k);
                 match crate::descriptor::view(table + u64::from(k) * 32) {
                     Some(View::Constant(address, size)) => {
-                        let Some((gpu, to)) = list.scratch(u64::from(size)) else {
-                            host.make_null(index);
-                            continue;
+                        let gpu = if let Some(gpu) = list.card_constant(address as u64, u64::from(size)) {
+                            gpu
+                        } else {
+                            let Some((gpu, to)) = list.scratch(u64::from(size)) else {
+                                host.make_null(index);
+                                continue;
+                            };
+                            list.defer_fill(to, address as *const u8, size as usize);
+                            gpu
                         };
-                        list.defer_fill(to, address as *const u8, size as usize);
                         host.constant_at(index, gpu, size);
                         #[cfg(feature = "diagnostics")]
                         {
