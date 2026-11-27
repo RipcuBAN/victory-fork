@@ -144,6 +144,12 @@ pub(crate) struct Translated {
 
 #[cfg(windows)]
 impl Shader {
+    #[cfg(test)]
+    pub(crate) fn programs(&self) -> Result<Vec<victory_shader::NativeProgram>, victory_shader::ShaderError> {
+        let c = victory_shader::Container::parse(&self.container)?;
+        victory_shader::native_programs(&c)
+    }
+
     /// The translation, made on first use; a shader that does not
     /// translate is logged once.
     pub(crate) fn translated(&self) -> Option<&Translated> {
