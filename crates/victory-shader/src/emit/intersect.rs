@@ -217,7 +217,7 @@ impl<'a> Lower<'a> {
                 // One look for the node's copy, before the branches: a
                 // node is 64 bytes on 64, so its first half lies in one
                 // 64 KiB page whatever its kind.
-                let (handle, byte) = self.bvh_memory(low, high, guard);
+                let (handle, byte) = self.bvh_memory(low, high, guard, true);
                 NodeAt::Memory {
                     handle,
                     byte,
@@ -294,7 +294,9 @@ impl<'a> Lower<'a> {
     /// host copy holding the address and the byte in that view
     /// ([`Lower::memory`]: a page the host has no copy of reads zeros and
     /// is left for the host to fetch, for lanes that run).
-    fn bvh_memory(&mut self, low: V, high: V, guard: Option<V>) -> (V, V) {
+    /// `top`: not in a branch of the instruction's own, so later loads may
+    /// share this look ([`Lower::memory_near`]).
+    fn bvh_memory(&mut self, low: V, high: V, guard: Option<V>, top: bool) -> (V, V) {
         #[cfg(test)]
         if let Some((slot, base)) = TEST_MEMORY.get() {
             // The buffer at heap slot `slot` holds the bytes from title
@@ -313,7 +315,76 @@ impl<'a> Lower<'a> {
             let at = self.s.m.select(c, inside, at, outside);
             return (handle, at);
         }
-        self.memory(low, high, guard, false)
+        if top {
+            self.memory_near(low, high, (low, high), guard)
+        } else {
+            self.memory(low, high, guard, false)
+        }
+    }
+
+    /// The 12 dwords of the second 64 bytes of a 128-byte box node.
+    /// In title memory the second half lies in the first half's 64 KiB page
+    /// unless the node starts in the last 64 bytes of the page (1 in 1,024):
+    /// reuses the first half's view and byte+64 without a second directory lookup.
+    fn bvh_second_words(&mut self, at: NodeAt) -> Vec<V> {
+        match at {
+            NodeAt::Buffer { handle, byte } => {
+                let size = self.s.m.i32(64);
+                let byte = self.s.m.bin(self.cur, Bin::Add, byte, size);
+                self.bvh_node_words(NodeAt::Buffer { handle, byte }, None, 0, 12)
+            }
+            NodeAt::Memory { low, high, .. } if !crate::emit::memory_near() => {
+                let (low, high) = self.address_plus(low, high, 64);
+                let (handle, byte) = self.bvh_memory(low, high, None, false);
+                let second = NodeAt::Memory { handle, byte, low, high };
+                self.bvh_node_words(second, None, 0, 12)
+            }
+            NodeAt::Memory { handle, byte, low, high } => {
+                let head = self.cur;
+                let (in_page, last_whole, size) = (
+                    self.s.m.i32(0xFFFF),
+                    self.s.m.i32(0xFF80),
+                    self.s.m.i32(64),
+                );
+                let within = self.s.m.bin(head, Bin::And, low, in_page);
+                let leaves = self.s.m.cmp(head, pred::IUGT, within, last_whole);
+                let (far, near, join) = (
+                    self.s.m.new_block(),
+                    self.s.m.new_block(),
+                    self.s.m.new_block(),
+                );
+                self.s.m.terminate(head, Term::CondBr(leaves, far, near));
+                self.cur = near;
+                let near_byte = self.s.m.bin(near, Bin::Add, byte, size);
+                let near_at = NodeAt::Memory { handle, byte: near_byte, low, high };
+                let near_words = self.bvh_node_words(near_at, None, 0, 12);
+                let near_end = self.cur;
+                self.s.m.terminate(near_end, Term::Br(join));
+                self.cur = far;
+                let (far_low, far_high) = self.address_plus(low, high, 64);
+                let (far_handle, far_byte) = self.bvh_memory(far_low, far_high, None, false);
+                let far_at = NodeAt::Memory {
+                    handle: far_handle,
+                    byte: far_byte,
+                    low: far_low,
+                    high: far_high,
+                };
+                let far_words = self.bvh_node_words(far_at, None, 0, 12);
+                let far_end = self.cur;
+                self.s.m.terminate(far_end, Term::Br(join));
+                self.cur = join;
+                let i32t = self.s.t.i32;
+                near_words
+                    .iter()
+                    .zip(&far_words)
+                    .map(|(&n, &f)| {
+                        let phi = self.s.m.phi(join, i32t);
+                        self.s.m.set_phi(phi, vec![(n, near_end), (f, far_end)]);
+                        phi
+                    })
+                    .collect()
+            }
+        }
     }
 
     /// `count` dwords of the node from its byte `base` + `offset` (`base`
@@ -335,7 +406,7 @@ impl<'a> Lower<'a> {
                 NodeAt::Memory { low, high, .. } => *second.get_or_insert_with(|| {
                     let (low, high) = self.address_plus(low, high, 64);
                     // Every lane in this block runs the instruction.
-                    let (handle, byte) = self.bvh_memory(low, high, None);
+                    let (handle, byte) = self.bvh_memory(low, high, None, false);
                     let k64 = self.s.m.i32(64);
                     (handle, self.s.m.bin(c, Bin::Sub, byte, k64))
                 }),
@@ -397,9 +468,11 @@ impl<'a> Lower<'a> {
         // 32-bit floats: 24 dwords from byte 16.
         self.cur = wide_block;
         let k16 = self.s.m.i32(16);
-        let words = self.bvh_node_words(at, None, 16, 24);
+        let mut words = self.bvh_node_words(at, None, 16, 12);
+        words.extend(self.bvh_second_words(at));
         let floats: Vec<V> = words.iter().map(|&w| self.as_float(w)).collect();
-        self.s.m.terminate(wide_block, Term::Br(join));
+        let wide_end = self.cur;
+        self.s.m.terminate(wide_end, Term::Br(join));
         // 16-bit floats: 24 halves in 12 dwords from byte 16, the low half
         // of a dword first.
         self.cur = half_block;
@@ -428,7 +501,7 @@ impl<'a> Lower<'a> {
             let phi = self.s.m.phi(join, f32t);
             self.s
                 .m
-                .set_phi(phi, vec![(floats[n], wide_block), (halves[n], half_block)]);
+                .set_phi(phi, vec![(floats[n], wide_end), (halves[n], half_block)]);
             coords.push(phi);
         }
         // The inverse direction held finite ([`bvh::boxes`]).

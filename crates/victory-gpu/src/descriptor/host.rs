@@ -1228,6 +1228,13 @@ pub(crate) fn probe_view_limit() {
 /// table past them is made afresh in these slots like any other.
 pub(crate) const DYNAMIC: u32 = 1 << 18;
 
+/// For `crate::host::wait_for_slots`: the fewest dynamic slots a view heap had
+/// free since the last frame-rate line (`u32::MAX`: none asked), and capacity.
+pub(crate) static DYNAMIC_LOW_LOG: [std::sync::atomic::AtomicU32; 2] = [
+    std::sync::atomic::AtomicU32::new(u32::MAX),
+    std::sync::atomic::AtomicU32::new(0),
+];
+
 impl HostHeap {
     pub(crate) fn new(sampler: bool, count: u32) -> Option<Self> {
         let host = host()?;
@@ -1480,6 +1487,11 @@ impl HostHeap {
             if enough {
                 self.too_long.fetch_min(n as u32, std::sync::atomic::Ordering::Relaxed);
             }
+            DYNAMIC_LOW_LOG[0].fetch_min(
+                self.free.load(std::sync::atomic::Ordering::Relaxed),
+                std::sync::atomic::Ordering::Relaxed,
+            );
+            DYNAMIC_LOW_LOG[1].store(self.dynamic, std::sync::atomic::Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             DYNAMIC_WHY[if !room {
                 0
@@ -1502,8 +1514,13 @@ impl HostHeap {
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::DynamicNs, started.elapsed().as_nanos() as u64);
         taken[first..first + n].fill(true);
-        self.free.fetch_sub(n as u32, std::sync::atomic::Ordering::Relaxed);
-        *next = ((first + n) % DYNAMIC as usize) as u32;
+        let free = self
+            .free
+            .fetch_sub(n as u32, std::sync::atomic::Ordering::Relaxed)
+            .saturating_sub(n as u32);
+        DYNAMIC_LOW_LOG[0].fetch_min(free, std::sync::atomic::Ordering::Relaxed);
+        DYNAMIC_LOW_LOG[1].store(self.dynamic, std::sync::atomic::Ordering::Relaxed);
+        *next = ((first + n) % end) as u32;
         Some(self.count + first as u32)
     }
 

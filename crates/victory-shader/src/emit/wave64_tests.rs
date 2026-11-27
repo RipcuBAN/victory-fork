@@ -745,7 +745,7 @@ fn a_far_early_out_is_left_out_and_the_gate_counts_the_lanes_of_both_halves() {
         "{:?}",
         kept.err()
     );
-    for (name, form) in [("early-outs", ir::without_early_outs(&p)), ("skips", ir::without_skips(&p, false))] {
+    for (name, form) in [("early-outs", ir::without_early_outs(&p)), ("skips", ir::without_skips(&p, false, false))] {
         let form = form.unwrap_or_else(|| panic!("without {name}: the far early-out stays"));
         assert_eq!(branches_named(&form, "s_cbranch_execnz"), 0, "without {name}");
     }
@@ -776,8 +776,8 @@ fn a_far_jump_that_does_work_is_not_an_early_out() {
         let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
         assert_eq!(branches_named(&p, "s_cbranch_execnz"), 1, "{name}");
         assert!(ir::without_early_outs(&p).is_none(), "{name}");
-        assert!(ir::without_skips(&p, false).is_none(), "{name}");
-        assert!(ir::without_skips(&p, true).is_none(), "{name}");
+        assert!(ir::without_skips(&p, false, false).is_none(), "{name}");
+        assert!(ir::without_skips(&p, true, false).is_none(), "{name}");
     }
 }
 
@@ -815,8 +815,8 @@ fn a_skip_whose_parked_scalars_pass_an_inner_branch_unchanged_is_left_out() {
     assert_eq!(branches_named(&p, "s_cbranch_execz"), 1);
     // (s22 comes back through a phi of the inner join whose two arguments are copies of one
     // value: only `deep` follows it)
-    assert!(ir::without_skips(&p, false).is_none());
-    let deep = ir::without_skips(&p, true).expect("left out");
+    assert!(ir::without_skips(&p, false, false).is_none());
+    let deep = ir::without_skips(&p, true, false).expect("left out");
     assert_eq!(branches_named(&deep, "s_cbranch_execz"), 0);
 }
 
@@ -824,8 +824,8 @@ fn a_skip_whose_parked_scalars_pass_an_inner_branch_unchanged_is_left_out() {
 fn a_skip_whose_parked_scalar_an_inner_branch_changes_is_kept() {
     let p = parked_across_an_inner_branch(0xBE96_0387); // s_mov_b32 s22, 7
     assert_eq!(branches_named(&p, "s_cbranch_execz"), 1);
-    assert!(ir::without_skips(&p, false).is_none());
-    assert!(ir::without_skips(&p, true).is_none());
+    assert!(ir::without_skips(&p, false, false).is_none());
+    assert!(ir::without_skips(&p, true, false).is_none());
 }
 
 /// `v_writelane_b32 vN, sX, K`.
