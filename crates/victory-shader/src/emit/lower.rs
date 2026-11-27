@@ -305,6 +305,10 @@ struct Lower<'a> {
     /// Console lanes 0 and 32 of a VGPR value, once a `v_readlane_b32` of one of them took
     /// both through LDS (see the readlane lowering).
     lane_pairs: HashMap<Value, (V, V)>,
+    /// Console lane `l` of a VGPR value, taken through LDS with the other reads of lane `l`
+    /// later in its block (`v_readlane_b32` with a constant lane: three of lane 63 in a row
+    /// end each pass of a scan loop), by (lane, value).
+    lane_reads: HashMap<(u32, Value), V>,
     /// A console wave64 program in host waves of 32: the LDS dword counting the console threads
     /// handed to host waves (`wave_base`), and the base made in the entry block.
     halves: Option<u32>,
@@ -1668,6 +1672,7 @@ impl<'a> Lower<'a> {
             pair_ptrs: None,
             splits: Vec::new(),
             lane_pairs: HashMap::new(),
+            lane_reads: HashMap::new(),
             halves,
             wave_base: None,
             flat: None,
@@ -8337,6 +8342,66 @@ impl<'a> Lower<'a> {
                         return int(self, pick((x0, x32)));
                     }
                     if std::env::var_os("VICTORY_EXCHANGE_WHY").is_some() { eprintln!("READLANE {} {}", "any", self.s.m.int_value(lane).map_or(-1, |v| v as i64)); }
+                    // A constant lane: with it the later reads of that lane in this block whose
+                    // values are made already (a lane read ignores EXEC: the same answer
+                    // here), up to eight behind one barrier.
+                    if let Some(l) = self.s.m.int_value(lane)
+                        && let Some(&Operand::Vector { reg, .. }) = v.src.first()
+                        && let Some(xv) = inst.read(Reg::V(reg))
+                    {
+                        if let Some(&r) = self.lane_reads.get(&(l as u32, xv)) {
+                            return int(self, r);
+                        }
+                        let mut reads = vec![(xv, a)];
+                        let insts = &self.x.p.blocks[self.cur_ir].insts;
+                        let after = insts.iter().position(|x| std::ptr::eq(x, inst)).map_or(insts.len(), |i| i + 1);
+                        for later in &insts[after..] {
+                            let Fields::Valu(lv) = &later.fields else { continue };
+                            if later.name() != "v_readlane_b32" || lv.src.get(1) != v.src.get(1) {
+                                continue;
+                            }
+                            let Some(&Operand::Vector { reg, .. }) = lv.src.first() else { continue };
+                            let Some(x) = later.read(Reg::V(reg)) else { continue };
+                            if reads.iter().any(|r| r.0 == x) || self.lane_reads.contains_key(&(l as u32, x)) {
+                                continue;
+                            }
+                            if let Some(&Val::I32(made)) = self.vals.get(&x) {
+                                reads.push((x, made));
+                                if reads.len() == 8 {
+                                    break;
+                                }
+                            }
+                        }
+                        if reads.len() > 1 {
+                            let cl = self.console_lane();
+                            let is = self.s.m.cmp(self.cur, pred::EQ, cl, lane);
+                            let k = self.exchange_start(self.cur, slot);
+                            let at = self.begin_guarded(Some(is));
+                            let lds = self.s.lds();
+                            for (j, &(_, made)) in reads.iter().enumerate() {
+                                let o = self.s.m.i32(j as u32);
+                                let at_j = self.s.m.bin(self.cur, Bin::Add, k, o);
+                                let ptr = self.s.m.element(self.cur, lds, at_j);
+                                self.s.m.store(self.cur, ptr, made);
+                            }
+                            self.end_guarded(at, &[]);
+                            let c2 = self.cur;
+                            self.group_sync(c2);
+                            let mut mine = None;
+                            for (j, &(x, _)) in reads.iter().enumerate() {
+                                let o = self.s.m.i32(j as u32);
+                                let at_j = self.s.m.bin(c2, Bin::Add, k, o);
+                                let ptr = self.s.m.element(c2, lds, at_j);
+                                let r = self.s.m.load(c2, ptr);
+                                self.lane_reads.insert((l as u32, x), r);
+                                if j == 0 {
+                                    mine = Some(r);
+                                }
+                            }
+                            self.owed = Some(c2);
+                            return int(self, mine.expect("one read at least"));
+                        }
+                    }
                     let cl = self.console_lane();
                     let is = self.s.m.cmp(self.cur, pred::EQ, cl, lane);
                     let k = self.exchange_start(self.cur, slot);
