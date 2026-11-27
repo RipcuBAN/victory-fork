@@ -381,12 +381,24 @@ extern "system" fn unknown_pipeline<const SLOT: usize>(
             match crate::pipeline::pieces::graphics(desc, _iid, out) {
                 Ok(answer) => return answer,
                 Err(why) => {
-                    static REFUSED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+                    // each reason with how many calls it refused; the table every 1,024 calls
+                    static REFUSED: Mutex<Vec<(String, u32)>> = Mutex::new(Vec::new());
                     let why = format!("{why:?}");
                     let mut refused = REFUSED.lock().unwrap_or_else(|e| e.into_inner());
-                    if refused.len() < 64 && !refused.contains(&why) {
-                        tracing::warn!(slot = "0x1c8", calls, "a pipeline is not made from its pieces: {why} (once a reason)");
-                        refused.push(why);
+                    let known = refused.iter().position(|r| r.0 == why);
+                    match known {
+                        Some(i) => refused[i].1 += 1,
+                        None if refused.len() < 64 => {
+                            tracing::warn!(slot = "0x1c8", calls, "a pipeline is not made from its pieces: {why} (once a reason)");
+                            refused.push((why, 1));
+                        }
+                        None => {}
+                    }
+                    if calls.is_multiple_of(1024) {
+                        let mut t = refused.clone();
+                        t.sort_by(|a, b| b.1.cmp(&a.1));
+                        let line: Vec<String> = t.iter().take(12).map(|(w, n)| format!("{n}x {w}")).collect();
+                        tracing::info!(calls, "0x1c8 pieces refused so far: {}", line.join(" | "));
                     }
                 }
             }
