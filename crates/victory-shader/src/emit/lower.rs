@@ -526,6 +526,18 @@ fn lane_uniform(p: &Program, st: &Structured, all: &[bool]) -> HashSet<Value> {
         }
         for (i, inst) in block.insts.iter().enumerate() {
             let name = inst.name();
+            // An unguarded LDS read from a wave-uniform address gives the same value in every
+            // arriving lane (fxceless/victory-fork 1170216f; `_d16` forms keep the other half of
+            // their register and are left out).
+            if let Fields::Ds { addr: Some(Operand::Vector { reg, .. }), gds: false, .. } = &inst.fields
+                && name.starts_with("ds_read")
+                && !name.contains("_d16")
+                && st.guards[b][i].is_none()
+                && inst.read(Reg::V(*reg)).is_some_and(|x| same.contains(&x))
+            {
+                same.extend(inst.writes.iter().filter(|w| w.0 != Reg::Scc).map(|w| w.1));
+                continue;
+            }
             let ops: Vec<Operand> = match &inst.fields {
                 Fields::Valu(v)
                     if v.dpp.is_none()
