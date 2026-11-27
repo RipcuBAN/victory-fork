@@ -461,10 +461,14 @@ fn translate(
         }
         return;
     }
-    let programs = match victory_shader::native::container_programs(&container) {
+    let mut programs = match victory_shader::native::container_programs(&container) {
         Ok(p) => p,
         Err(e) => return t.fail(e.to_string(), example),
     };
+    // (the form a run translates: `victory_shader::emit::translate` does the same)
+    for program in &mut programs {
+        emit::host_form(&container, program);
+    }
     // `VICTORY_NATIVE_HEADS=<file>`: each native program's first 36 bytes
     // (the console compiler's `v_nop` header carries its hash) with the
     // container's line, appended: to match the raw code device methods 0x1c8
