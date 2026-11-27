@@ -4202,7 +4202,10 @@ impl<'a> Lower<'a> {
         let meeting = self.s.m.bin(join, Bin::And, old, even);
         let two = self.s.m.i32(2);
         let target = self.s.m.bin(join, Bin::Add, meeting, two);
-        self.s.m.terminate(join, Term::Br(spin));
+        // the second to arrive (an odd count before it) finds the other there: no look
+        let odd = self.s.m.bin(join, Bin::And, old, one);
+        let second = self.s.m.cmp(join, pred::NE, odd, zero);
+        self.s.m.terminate(join, Term::CondBr(second, exit, spin));
         // the first lane alone looks (32 atomics on one dword a look were the meeting's cost:
         // run n10, vfx_triangleClip DefragHeap 16.6 ms a frame), the wave takes its answer
         let poll = self.s.m.new_block();
