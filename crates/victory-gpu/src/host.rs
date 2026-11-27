@@ -4041,6 +4041,72 @@ mod fill_ahead {
 
 pub(crate) use fill_ahead::wrote as shaders_write;
 
+/// Title buffer copies done on the card since the frame line ([`card_copy`]): copies, bytes.
+static CARD_COPIES: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// `VICTORY_CARD_COPY=1` (off by default): a title buffer copy whose source flights' shaders may
+/// still be writing, between two host copies in the card's memory, is recorded in the list
+/// itself, as the console's queue runs it: no wait at submission for the flights to land so
+/// that the CPU can copy title memory (run n6: every frame two 2 KiB copies out of the buffers
+/// the particle and reflection computes write, ~72 ms a frame of the submitting thread
+/// waiting). Both copies are brought up to date before the list runs, the destination is
+/// declared written by the list (its bytes go back to title memory as shader writes do), and
+/// UAV barriers order the copy after the shaders before it and before those after it.
+/// Run n7: 18 copies a frame went to the card and none waited, but the copies' destinations are
+/// constant buffers (not 256-byte aligned) that draws read through fills of upload memory, which
+/// then waited for the flights instead: median 138 ms against 120 without. Upgrade: such
+/// constants filled on the card, from the card's copy.
+pub(crate) fn card_copy(list: &HostList, dst: u64, src: u64, len: u64) -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if len == 0 || !*ON.get_or_init(|| std::env::var_os("VICTORY_CARD_COPY").is_some_and(|v| v == "1")) {
+        return false;
+    }
+    let (Some(from), Some(to)) = (crate::shadow::find(src, len), crate::shadow::find(dst, len)) else {
+        return false;
+    };
+    if !from.carded() || !to.carded() || std::sync::Arc::ptr_eq(&from, &to) || from.left(src) < len || to.left(dst) < len {
+        return false;
+    }
+    // only where the copy on the CPU would wait for flights
+    if !from.writes_pending() && fill_ahead::on_for(src as usize, len as usize) {
+        return false;
+    }
+    from.refresh(list, src, len);
+    to.refresh(list, dst, len);
+    to.gpu_writes(list, dst, len);
+    let barrier = || D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                pResource: std::mem::ManuallyDrop::new(None),
+            }),
+        },
+    };
+    // SAFETY: an open list being recorded by this thread; both buffers live as long as their
+    // copies, which the list keeps through `refresh` and `gpu_writes`.
+    unsafe {
+        list.list.ResourceBarrier(&[barrier()]);
+        list.list.CopyBufferRegion(&to.buffer, to.offset(dst), &from.buffer, from.offset(src), len);
+        list.list.ResourceBarrier(&[barrier()]);
+    }
+    CARD_COPIES[0].fetch_add(1, Ordering::Relaxed);
+    CARD_COPIES[1].fetch_add(len, Ordering::Relaxed);
+    true
+}
+
+/// With the frame line: [`card_copy`]'s copies.
+fn card_copy_line(frames: f64) {
+    let [n, bytes] = [0, 1].map(|i| CARD_COPIES[i].swap(0, Ordering::Relaxed));
+    if n > 0 {
+        tracing::info!(
+            "title buffer copies done on the card (VICTORY_CARD_COPY): {:.1} per frame, {:.1} KB",
+            n as f64 / frames,
+            bytes as f64 / 1024.0 / frames
+        );
+    }
+}
+
 /// Diagnostics: the fills of upload memory that made a submission wait for
 /// flights (`blocked_by`), which one they are, and whether the wait was
 /// needed: the bytes the fill reads are kept when it blocks and compared
@@ -4841,6 +4907,7 @@ fn late_line(frames: f64) {
     #[cfg(feature = "diagnostics")]
     fill_check::line();
     fill_ahead::line(frames);
+    card_copy_line(frames);
     let s: Vec<f64> = LATE_STATS.iter().map(|s| s.swap(0, Ordering::Relaxed) as f64 / frames).collect();
     tracing::info!(
         "submissions sent ahead per frame: {:.1} in {:.1} settles ({:.1} flights each time), {:.1} ms waiting for the card in them; \
