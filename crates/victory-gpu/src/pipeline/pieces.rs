@@ -512,7 +512,7 @@ fn state_of(g: &Graphics) -> Result<GraphicsState, Refusal> {
     s.topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE(g.topology.into());
 
     // The input layout: every element in slot 0, per vertex, at the byte
-    // offset the piece gives.
+    // offset and semantic index the piece gives.
     s.names = g
         .elements
         .iter()
@@ -527,7 +527,7 @@ fn state_of(g: &Graphics) -> Result<GraphicsState, Refusal> {
         .zip(&s.names)
         .map(|(e, name)| D3D12_INPUT_ELEMENT_DESC {
             SemanticName: PCSTR(name.as_ptr().cast()),
-            SemanticIndex: 0,
+            SemanticIndex: e.index,
             Format: DXGI_FORMAT(crate::resource::pc_format(e.format) as i32),
             InputSlot: 0,
             AlignedByteOffset: e.offset,

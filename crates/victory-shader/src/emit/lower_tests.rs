@@ -1017,3 +1017,20 @@ fn thread_ticket_skips_when_lds_is_full_32kb() {
         lowered.lds_dwords
     );
 }
+
+#[test]
+fn scalar_pack_b16_variants_lower() {
+    let words = [
+        0xBE80_0381_u32, // s_mov_b32 s0, 1
+        0xBE81_0382,     // s_mov_b32 s1, 2
+        0x9902_0100,     // s_pack_ll_b32_b16 s2, s0, s1
+        0x9983_0102,     // s_pack_lh_b32_b16 s3, s2, s1
+        0x9A04_0302,     // s_pack_hh_b32_b16 s4, s2, s3
+        0x7E02_0204,     // v_mov_b32 v1, s4
+        0x3408_0082,     // v_lshlrev_b32 v4, 2, v0
+        0xD834_0000,
+        0x0000_0104,     // ds_write_b32 v4, v1
+        S_ENDPGM,
+    ];
+    lowers(&words, 1 << 15).expect("s_pack_{ll,lh,hh}_b32_b16 must lower");
+}

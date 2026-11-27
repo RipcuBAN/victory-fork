@@ -535,6 +535,8 @@ pub fn compute(packet: &[u8], code: usize, metadata: usize) -> Result<Draft, Ref
 pub struct Element {
     /// Its semantic name: letters, digits and underscores.
     pub name: String,
+    /// Semantic index (e.g. `COLOR0`, `COLOR1`).
+    pub index: u32,
     /// DXGI format.
     pub format: u32,
     /// Byte offset in the vertex.
@@ -908,10 +910,9 @@ impl Graphics {
             // Words 0, 2, 4 and 5 lie where D3D12's element description has
             // the semantic index, the slot, the class and the step rate, in
             // that order (words 1 and 3 are where it has the format and the
-            // offset). All were zero wherever seen, so that order is a
-            // guess, and each refusal names the word that carried a value.
+            // offset). Word 0 (semantic index) is confirmed by live pairs like
+            // COLOR0/COLOR1 (`[0, 1c, 0, 0, 0, 0]`, `[1, 1c, 0, 4, 0, 0]`).
             for (at, why) in [
-                (0, "an input element with a value in word 0 (the semantic index, by a guess)"),
                 (2, "an input element with a value in word 2 (the slot, by a guess)"),
                 (4, "an input element with a value in word 4 (the class, by a guess)"),
                 (5, "an input element with a value in word 5 (the step rate, by a guess)"),
@@ -920,12 +921,16 @@ impl Graphics {
                     return Err(why);
                 }
             }
+            if words[0] > 32 {
+                return Err("an input element with an implausible semantic index");
+            }
             if words[3] > 0x800 {
                 return Err("an input element at an implausible byte offset");
             }
             elements.push(Element {
                 // (checked ASCII above)
                 name: String::from_utf8_lossy(name).into_owned(),
+                index: words[0],
                 format: words[1],
                 offset: words[3],
             });
@@ -1069,7 +1074,7 @@ impl Graphics {
         for (e, to) in self.elements.iter().zip(extra.chunks_exact_mut(ELEMENT)) {
             to[..e.name.len()].copy_from_slice(e.name.as_bytes());
             // semantic index, format, slot, byte offset
-            for (i, v) in [0, e.format, 0, e.offset].into_iter().enumerate() {
+            for (i, v) in [e.index, e.format, 0, e.offset].into_iter().enumerate() {
                 to[NAME + 4 * i..NAME + 4 * i + 4].copy_from_slice(&v.to_le_bytes());
             }
         }
@@ -1084,7 +1089,7 @@ impl Graphics {
                 let (_, channels) = element_shape(e.format)?;
                 Some(Row {
                     name: &e.name,
-                    index: 0,
+                    index: e.index,
                     system: 0,
                     component: 3,
                     register: i as u32,
@@ -1917,6 +1922,7 @@ mod tests {
             g.elements[1],
             Element {
                 name: "COLOR".into(),
+                index: 0,
                 format: 28,
                 offset: 12
             }
@@ -2427,18 +2433,33 @@ mod tests {
     fn input_elements_with_values_are_refused_by_their_word() {
         let packet = graphics_packet(false, 0, &[]);
         let at = |word: usize| S_BLOCK + 17 + 4 * word;
-        for (word, field) in [(0, "word 0"), (2, "word 2"), (4, "word 4"), (5, "word 5")] {
+        for (word, field) in [(2, "word 2"), (4, "word 4"), (5, "word 5")] {
             let mut s = state_piece(&ELEMENTS);
             put(&mut s, at(word), 1);
             let reason = Graphics::parse(&packet, &s, false).unwrap_err();
             assert!(reason.contains(field), "{reason}");
         }
-        // The format and the offset are read, wherever the others stand.
+        // Word 0 (semantic index), format and offset are read; absurd semantic indices are refused.
         let mut s = state_piece(&ELEMENTS);
+        put(&mut s, at(0), 2);
         put(&mut s, at(1), 2);
         put(&mut s, at(3), 8);
         let g = Graphics::parse(&packet, &s, false).unwrap();
-        assert_eq!((g.elements[0].format, g.elements[0].offset), (2, 8));
+        assert_eq!(
+            (g.elements[0].index, g.elements[0].format, g.elements[0].offset),
+            (2, 2, 8)
+        );
+        // Semantic index propagates into ISG1 of the vertex container.
+        let code = code(11);
+        let meta = metadata(GRAPHICS_METADATA, code.len(), &[hash()]);
+        let vs = fill(g.vertex(code.len(), meta.len()).unwrap(), &code, &meta);
+        let c = crate::Container::parse(&vs).unwrap();
+        let isg = c.part(FourCC::ISG1).unwrap().data;
+        assert_eq!(u32_at(isg, 8 + 8), Ok(2));
+
+        let mut bad = state_piece(&ELEMENTS);
+        put(&mut bad, at(0), 99);
+        assert!(Graphics::parse(&packet, &bad, false).is_err());
     }
 
     #[test]
@@ -2488,9 +2509,8 @@ mod tests {
         );
         assert!(refused(&|s| s[S_TOPOLOGY] = 2), "lines");
         assert!(refused(&|s| put(s, S_SAMPLES, 4)), "multisampling");
-        // The element's first word after its name (index, slot, class or
-        // step rate: all must be zero).
-        assert!(refused(&|s| put(s, S_BLOCK + 8 + 9, 1)));
+        // The element's slot word (word 2) must be zero (slot, class, step rate).
+        assert!(refused(&|s| put(s, S_BLOCK + 8 + 9 + 8, 1)));
         // An empty layout is one.
         assert!(Graphics::parse(&packet, &state_piece(&[]), false).is_ok());
     }
