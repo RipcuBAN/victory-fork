@@ -439,6 +439,19 @@ fn emit_any(
         && let Ok((shader, wave)) = emit_program(c, native, &q, &qst, &qio, &qres)
         && wave != Some(64)
     {
+        // Only where it saves barriers: without its skips every lane walks the code they
+        // skipped (run n10: cascadeshadows_classifyCS_ShadowTileBalanceRTCost, no barrier
+        // either way, 10.9 ms a frame).
+        let fewer = lower::last_barriers();
+        lower::take_needs();
+        if let Ok((plain, wave)) = emit_program(c, native, p, st, io, res)
+            && wave != Some(64)
+            && lower::last_barriers() <= fewer
+        {
+            return Ok(plain);
+        }
+        lower::take_needs();
+        lower::set_last_barriers(fewer);
         SKIPLESS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         return Ok(shader);
     }

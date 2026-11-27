@@ -490,6 +490,11 @@ pub(super) fn last_barriers() -> u64 {
     LAST_BARRIERS.with(|c| c.get())
 }
 
+/// Says that the lowering kept is one made before the last ([`last_barriers`]).
+pub(super) fn set_last_barriers(n: u64) {
+    LAST_BARRIERS.with(|c| c.set(n));
+}
+
 fn need(block: usize) {
     NEEDS.with_borrow_mut(|n| {
         if !n.contains(&block) {
