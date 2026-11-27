@@ -1349,7 +1349,20 @@ impl<'a> Tracer<'a> {
                     Ok(source) if self.anywhere(&source) => Ok(source),
                     _ => Err(e),
                 },
-                None => Err(e),
+                // The edges that hold a descriptor all hold one constant (an immediate
+                // sampler the compiler made inside a skipped branch and reads after it, which
+                // the branches taken wave-wide join with what the registers held before):
+                // that one; a lane that came the other way reads no named descriptor on the
+                // console either.
+                None => {
+                    let found: Vec<Source> = (0..self.p.blocks[block].preds.len())
+                        .filter_map(|j| self.classify(&edge(j), joins, known).ok())
+                        .collect();
+                    match found.first() {
+                        Some(first @ Source::Constant(_)) if found.iter().all(|f| f == first) => Ok(first.clone()),
+                        _ => Err(e),
+                    }
+                }
             },
         };
         joins.pop();

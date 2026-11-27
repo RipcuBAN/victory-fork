@@ -628,7 +628,9 @@ fn emit_any(
                 forms[0].1.as_ref().map(|f| &f.0),
                 Some(p),
             ];
-            if let Some(base) = bases.into_iter().flatten().next() {
+            // each base in turn: one the tracing of descriptors fails on in the wave-wide
+            // form (a sampler built inside a skip and used after it) may go in another
+            for base in bases.into_iter().flatten() {
                 let again = widen(c, native, base, why);
                 report("wave-wide branches (last)", &again);
                 if done(&again) {
