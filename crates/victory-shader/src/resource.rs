@@ -31,6 +31,16 @@ pub struct Address {
     /// descriptor's address).
     pub offset: u32,
     pub dynamic: Option<Value>,
+    /// Optional second computed term added modulo 2^32 (e.g. a base + dynamic
+    /// offset further indexed by a scalar/vector offset register).
+    pub dynamic2: Option<Value>,
+}
+
+impl Address {
+    /// Whether this address has any runtime-computed offset term.
+    pub fn is_dynamic(&self) -> bool {
+        self.dynamic.is_some() || self.dynamic2.is_some()
+    }
 }
 
 /// [`Address::param`] of the program's own code: a constant table the
@@ -388,11 +398,12 @@ enum Term {
 }
 
 /// A 32-bit sum: optional root parameter (as its first dword), constant,
-/// optional computed term.
+/// and up to two computed terms.
 struct Sum {
     base: Option<Value>,
     offset: u32,
     dynamic: Option<Value>,
+    dynamic2: Option<Value>,
 }
 
 struct Tracer<'a> {
@@ -623,6 +634,9 @@ impl<'a> Tracer<'a> {
         if base.root != RootType::Table {
             return None;
         }
+        if address.dynamic2.is_some() {
+            return None;
+        }
         let dynamic = address.dynamic?;
         let (input, shift) = match self.sop2(dynamic, &["s_lshl_b32"]) {
             Some((_, [Term::Value(input), Term::Const(shift)])) => (input, (shift & 31) as u8),
@@ -649,6 +663,7 @@ impl<'a> Tracer<'a> {
                     base: None,
                     offset: c,
                     dynamic: None,
+                    dynamic2: None,
                 };
             }
             Term::Value(v) => v,
@@ -657,6 +672,7 @@ impl<'a> Tracer<'a> {
             base: None,
             offset: 0,
             dynamic: Some(v),
+            dynamic2: None,
         };
         if let Some(reg) = self.inputs[v.0 as usize] {
             return match self.param_of(reg) {
@@ -664,6 +680,7 @@ impl<'a> Tracer<'a> {
                     base: Some(v),
                     offset: 0,
                     dynamic: None,
+                    dynamic2: None,
                 },
                 _ => dynamic,
             };
@@ -673,6 +690,7 @@ impl<'a> Tracer<'a> {
                 base: Some(v),
                 offset: 0,
                 dynamic: None,
+                dynamic2: None,
             };
         }
         // Paths that each add an index to a table in the code and meet before one
@@ -685,6 +703,7 @@ impl<'a> Tracer<'a> {
                 base: Some(pc),
                 offset: 0,
                 dynamic: Some(v),
+                dynamic2: None,
             };
         }
         // An address computed in VGPRs and taken from the first lane (a
@@ -711,13 +730,22 @@ impl<'a> Tracer<'a> {
             return dynamic;
         };
         let (x, y) = (self.sum(a), self.sum(b));
-        if x.base.is_some() && y.base.is_some() || x.dynamic.is_some() && y.dynamic.is_some() {
+        if x.base.is_some() && y.base.is_some() {
+            return dynamic;
+        }
+        let mut dyns = [x.dynamic, x.dynamic2, y.dynamic, y.dynamic2]
+            .into_iter()
+            .flatten();
+        let d1 = dyns.next();
+        let d2 = dyns.next();
+        if dyns.next().is_some() {
             return dynamic;
         }
         Sum {
             base: x.base.or(y.base),
             offset: x.offset.wrapping_add(y.offset),
-            dynamic: x.dynamic.or(y.dynamic),
+            dynamic: d1,
+            dynamic2: d2,
         }
     }
 
@@ -887,6 +915,7 @@ impl<'a> Tracer<'a> {
                 param: MEMORY,
                 offset: 0,
                 dynamic: None,
+                dynamic2: None,
             })
         } else {
             Err(why)
@@ -932,6 +961,7 @@ impl<'a> Tracer<'a> {
                         base: None,
                         offset: off,
                         dynamic: None,
+                        dynamic2: None,
                     },
                 )
             }
@@ -951,8 +981,13 @@ impl<'a> Tracer<'a> {
             _ => hi,
         };
         let s = self.sum(lo);
-        if s.dynamic.is_some() && extra.dynamic.is_some() {
-            return Err("an address with two computed terms");
+        let mut dyns = [s.dynamic, s.dynamic2, extra.dynamic, extra.dynamic2]
+            .into_iter()
+            .flatten();
+        let dynamic = dyns.next();
+        let dynamic2 = dyns.next();
+        if dyns.next().is_some() {
+            return Err("an address with three computed terms");
         }
         let base = s.base.ok_or_else(|| self.why_no_base(s.dynamic))?;
         if let Some(pc) = self.getpc(base) {
@@ -968,7 +1003,8 @@ impl<'a> Tracer<'a> {
             return Ok(Address {
                 param: CODE,
                 offset: first.wrapping_add(s.offset).wrapping_add(extra.offset),
-                dynamic: s.dynamic.or(extra.dynamic),
+                dynamic,
+                dynamic2,
             });
         }
         let reg = self.inputs[base.0 as usize].ok_or("an address not from a root parameter")?;
@@ -991,13 +1027,14 @@ impl<'a> Tracer<'a> {
                 if !(kept || hi == high) {
                     return Err("an address with an untracked high half");
                 }
-                if s.dynamic.is_some() || extra.dynamic.is_some() {
+                if dynamic.is_some() {
                     return Err("a vertex buffer picked by a computed slot");
                 }
                 return Ok(Address {
                     param,
                     offset: s.offset.wrapping_add(extra.offset),
                     dynamic: None,
+                    dynamic2: None,
                 });
             }
             RootType::Descriptor => {
@@ -1009,7 +1046,6 @@ impl<'a> Tracer<'a> {
         };
         // shortcut: with a computed term, a high half that adds anything to the
         // base's is taken as the carry of that term (offsets below 4 GB).
-        let dynamic = s.dynamic.or(extra.dynamic);
         if !self.high_half(hi, high)
             && !(dynamic.is_some() && high.is_some_and(|h| self.carried(hi, h)))
         {
@@ -1018,7 +1054,8 @@ impl<'a> Tracer<'a> {
         Ok(Address {
             param,
             offset: s.offset.wrapping_add(extra.offset),
-            dynamic: s.dynamic.or(extra.dynamic),
+            dynamic,
+            dynamic2,
         })
     }
 
@@ -1217,6 +1254,7 @@ impl<'a> Tracer<'a> {
                     base: None,
                     offset: 0,
                     dynamic: None,
+                    dynamic2: None,
                 },
             )?;
             return Ok(Source::Built {
@@ -1282,7 +1320,7 @@ impl<'a> Tracer<'a> {
     fn anywhere(&self, source: &Source) -> bool {
         match source {
             Source::Constant(_) => true,
-            Source::Built { address, .. } => address.dynamic.is_none(),
+            Source::Built { address, .. } => !address.is_dynamic(),
             Source::Loaded { load, .. } => {
                 let inst = self.inst(*load);
                 match &inst.fields {
@@ -1293,7 +1331,7 @@ impl<'a> Tracer<'a> {
                         ..
                     } => self
                         .smem_address(inst, base, *offset, soffset)
-                        .is_ok_and(|a| a.dynamic.is_none()),
+                        .is_ok_and(|a| !a.is_dynamic()),
                     _ => false,
                 }
             }
@@ -1750,7 +1788,7 @@ impl<'a> Tracer<'a> {
             self.runs(site, known)?;
             let a = address(site)?;
             let want = a0.offset.wrapping_add(4 * (first + k) as u32);
-            if (a.param, a.dynamic) != (a0.param, a0.dynamic)
+            if (a.param, a.dynamic, a.dynamic2) != (a0.param, a0.dynamic, a0.dynamic2)
                 || a.offset.wrapping_add(4 * dword as u32) != want
             {
                 return Err("a descriptor read from the first lane of loads that do not line up");
@@ -2288,7 +2326,7 @@ impl<'a> Tracer<'a> {
             }
         };
         let a = address(*loads.first()?)?;
-        if a.dynamic.is_some() || loads.iter().any(|&l| address(l) != Some(a)) {
+        if a.is_dynamic() || loads.iter().any(|&l| address(l) != Some(a)) {
             return None;
         }
         // The handle is made where the descriptor is used, from the load's
@@ -2565,6 +2603,7 @@ pub(crate) mod tests {
             param,
             offset,
             dynamic: None,
+            dynamic2: None,
         }
     }
 

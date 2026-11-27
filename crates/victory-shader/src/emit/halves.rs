@@ -127,7 +127,7 @@ impl<'a> Lower<'a> {
                 let Some(a) = self.scalar.get(load) else {
                     continue;
                 };
-                if a.dynamic.is_some() {
+                if a.is_dynamic() {
                     if let Some(rp) = self.x.native.layout.get(a.param)
                         && rp.root == RootType::Table
                     {

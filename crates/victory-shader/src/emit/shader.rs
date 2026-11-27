@@ -742,6 +742,14 @@ impl Shader {
             self.m.named_md("dx.viewIdState", vec![view_node]);
         }
 
+        if graphics {
+            if self.pixel {
+                align_row_interp(&mut self.inputs, true);
+            } else {
+                align_row_interp(&mut self.outputs, false);
+            }
+        }
+
         let sigs = if graphics {
             let ins = self.signature_md(self.inputs.clone());
             let outs = self.signature_md(self.outputs.clone());
@@ -949,5 +957,51 @@ impl Shader {
             list.push(Some(self.m.md_node(ops)));
         }
         Some(self.m.md_node(list))
+    }
+}
+
+/// Elements packed into the same register row must share one interpolation
+/// mode in DXIL. Integer elements (`comp != 9`) and `SV_IsFrontFace`
+/// (`kind == 13`) require `constant` (`1`), so any other element packed into
+/// that row was declared `nointerpolation` as well; in a pixel shader, an
+/// unread input inherits the mode of a read input in the same row.
+fn align_row_interp(elements: &mut [SigElement], pixel_inputs: bool) {
+    let mut row_interp: std::collections::HashMap<u32, (u8, u8)> =
+        std::collections::HashMap::new();
+    for e in elements.iter() {
+        let Some(row) = e.row else { continue };
+        if e.interp == 0 {
+            continue;
+        }
+        let prio = if e.kind == 13 || e.comp != 9 {
+            2
+        } else if pixel_inputs && e.usage != 0 {
+            1
+        } else {
+            0
+        };
+        if prio == 0 {
+            continue;
+        }
+        row_interp
+            .entry(row)
+            .and_modify(|cur| {
+                if prio > cur.0 {
+                    *cur = (prio, e.interp);
+                }
+            })
+            .or_insert((prio, e.interp));
+    }
+    for e in elements.iter_mut() {
+        let Some(row) = e.row else { continue };
+        if e.interp == 0 {
+            continue;
+        }
+        let Some(&(prio, mode)) = row_interp.get(&row) else {
+            continue;
+        };
+        if prio == 2 || (pixel_inputs && e.usage == 0) {
+            e.interp = mode;
+        }
     }
 }

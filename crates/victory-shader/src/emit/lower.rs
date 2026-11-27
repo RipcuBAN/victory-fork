@@ -1895,7 +1895,7 @@ impl<'a> Lower<'a> {
         };
         let c = self.cur;
         let mut off = self.s.m.i32(a.offset);
-        if let Some(d) = a.dynamic {
+        for d in [a.dynamic, a.dynamic2].into_iter().flatten() {
             let d = self.i32_of(d)?;
             off = self.s.m.bin(c, Bin::Add, off, d);
         }
@@ -3231,7 +3231,7 @@ impl<'a> Lower<'a> {
         use super::shader::USER_VIEW_ADDRESS;
         let a = self.scalar.get(&site).copied()?;
         let rp = *self.x.native.layout.get(a.param)?;
-        if rp.root != RootType::Table || a.dynamic.is_some() || a.offset % 32 != 0 {
+        if rp.root != RootType::Table || a.is_dynamic() || a.offset % 32 != 0 {
             return None;
         }
         let dword = a.offset / 4;
@@ -7704,7 +7704,7 @@ impl<'a> Lower<'a> {
         };
         let c = self.cur;
         let mut addr = self.s.m.i32(a.offset);
-        if let Some(value) = a.dynamic {
+        for value in [a.dynamic, a.dynamic2].into_iter().flatten() {
             let mut d = self.i32_of(value)?;
             // A term held per lane reached the address through
             // `v_readfirstlane_b32`: the first lane's.
@@ -7881,10 +7881,14 @@ impl<'a> Lower<'a> {
     fn built_offset(&mut self, src: &Source) -> Result<(u32, Option<V>), Why> {
         match src {
             Source::Built { address, .. } => {
-                let mut x = match address.dynamic {
-                    Some(v) => Some(self.i32_of(v)?),
-                    None => None,
-                };
+                let mut x: Option<V> = None;
+                for v in [address.dynamic, address.dynamic2].into_iter().flatten() {
+                    let d = self.i32_of(v)?;
+                    x = Some(match x {
+                        Some(acc) => self.s.m.bin(self.cur, Bin::Add, acc, d),
+                        None => d,
+                    });
+                }
                 if let Some(bias) = self.root_bias(address.param) {
                     x = Some(match x {
                         Some(d) => self.s.m.bin(self.cur, Bin::Add, d, bias),
@@ -7935,7 +7939,7 @@ impl<'a> Lower<'a> {
         };
         let a = self.scalar.get(load)?;
         let rp = self.x.native.layout.get(a.param)?;
-        (rp.root == RootType::Table && a.dynamic.is_none())
+        (rp.root == RootType::Table && !a.is_dynamic())
             .then(|| (rp.slot, a.offset / 4 + u32::from(*first)))
     }
 
@@ -8394,10 +8398,13 @@ impl<'a> Lower<'a> {
             return Err("a DPP operand");
         };
         let x = self.i32_of(inst.read(Reg::V(reg)).ok_or("a DPP operand")?)?;
-        // Quad permutations and DPP8 stay in groups the pixel layout shares.
-        let quad = matches!(dpp, Dpp::Row { ctrl: 0..=0xFF, .. });
-        let mesh_quad = self.s.mesh.is_some() && quad;
-        if !mesh_quad {
+        // Quad permutations and quad-local DPP8 stay in groups the pixel layout shares.
+        let quad = match dpp {
+            Dpp::Row { ctrl, .. } => ctrl <= 0xFF,
+            Dpp::Lanes { sel, .. } => (0..8).all(|i| ((sel >> (3 * i)) ^ i) & 4 == 0),
+        };
+        let use_quad = (self.s.mesh.is_some() || self.s.pixel) && quad;
+        if !use_quad {
             self.cross_lane(quad)?;
         }
         let c = self.cur;
@@ -8480,6 +8487,7 @@ impl<'a> Lower<'a> {
                 let ctrl = u32::from(ctrl);
                 self.quad_read(x, src, [0, 1, 2, 3].map(|q| ctrl >> (2 * q) & 3))
             }
+            Dpp::Lanes { .. } if use_quad => self.quad_pick(x, src),
             _ => self.read_lane(x, src),
         };
         let mut enable = None;
@@ -12792,7 +12800,7 @@ impl<'a> Lower<'a> {
         let Source::Loaded { load, first } = src else {
             return None;
         };
-        let a = self.scalar.get(load).filter(|a| a.dynamic.is_none())?;
+        let a = self.scalar.get(load).filter(|a| !a.is_dynamic())?;
         Some((a.param, a.offset + 4 * u32::from(*first)))
     }
 
