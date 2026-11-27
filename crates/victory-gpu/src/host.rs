@@ -3769,6 +3769,15 @@ fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Op
                             LATE_STATS[15].fetch_add(1, Ordering::Relaxed);
                             #[cfg(feature = "diagnostics")]
                             fill_check::blocked_copy(written, dst, src, len);
+                            // the first few: which side made it wait
+                            static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                            if SAID.fetch_add(1, Ordering::Relaxed) < 5 {
+                                tracing::info!(
+                                    "a title buffer copy of {len} bytes from {src:#x} to {dst:#x} waits for flights: it {}                                      where their shaders may write{}",
+                                    if touches(written, dst, dst + len) { "writes" } else { "reads" },
+                                    if touches(written, src, src + len) { " (and reads there)" } else { "" }
+                                );
+                            }
                         }
                         return Some(WHY_READ);
                     }
