@@ -88,6 +88,9 @@ pub(crate) struct Lowered {
     /// Whether the program uses wave operations.
     #[cfg(test)]
     pub wave_ops: bool,
+    /// LDS dwords allocated for the compute/mesh group.
+    #[cfg(test)]
+    pub lds_dwords: u32,
 }
 
 pub(crate) struct Parts<'a> {
@@ -1252,6 +1255,11 @@ pub(super) fn reads_mask_as_data(st: &Structured, i: &Inst) -> bool {
         }
         _ => return false,
     };
+    if i.read(Reg::Scc)
+        .is_some_and(|v| st.scc_some.contains_key(&v))
+    {
+        return true;
+    }
     ops.into_iter().any(|op| match *op {
         Operand::Scalar { code, .. } if code != NULL => i.read(Reg::S(code)).is_some_and(is_mask),
         _ => false,
@@ -1452,8 +1460,9 @@ impl<'a> Lower<'a> {
                     pair_base = Some(s.lds_dwords);
                     s.lds_dwords += 3 * (group / 64);
                 }
-            } else if console_lanes && group > wave && ticket_on() {
-                // the flat id rounded down is not a host wave's base on every host (#1243)
+            } else if console_lanes && group > wave && ticket_on() && s.lds_dwords < 8192 {
+                // the flat id rounded down is not a host wave's base on every host (#1243);
+                // skip when the program already fills all 32 KiB of TGSM so DXIL stays legal.
                 ticket = Some(s.lds_dwords);
                 s.lds_dwords += 1;
             }
@@ -1898,6 +1907,30 @@ impl<'a> Lower<'a> {
             };
             self.vals.insert(w, val);
         }
+    }
+
+    /// Per-lane shape of a VGPR written inside a whole-wave section when a
+    /// `v_readlane_b32` reads one constant lane of it after the section ends.
+    pub(super) fn section_lane_shape(
+        &self,
+        inst: &Inst,
+        src_op: &Operand,
+        lane_op: &Operand,
+    ) -> Option<super::wave::Shape> {
+        let &Operand::Vector { reg, .. } = src_op else {
+            return None;
+        };
+        let xv = inst.read(Reg::V(reg))?;
+        let l = match *lane_op {
+            Operand::Const(c) => crate::resource::inline(c)?,
+            Operand::Literal(x) => x,
+            _ => return None,
+        };
+        let &b = self.def_block.get(&xv)?;
+        self.sections
+            .get(&b)?
+            .values()
+            .find_map(|sec| sec.lane_shapes.get(&(xv, l)).copied())
     }
 
     /// A value a whole-wave section leaves, as DXIL wave operations over the
@@ -2536,6 +2569,8 @@ impl<'a> Lower<'a> {
             quad_reads: self.s.quad_reads,
             #[cfg(test)]
             wave_ops: self.s.flags & flags::WAVE_OPS != 0,
+            #[cfg(test)]
+            lds_dwords: self.s.lds_dwords,
             dxil: self.s.finish(),
             user_data,
             samplers: self.samplers,
@@ -3493,6 +3528,9 @@ impl<'a> Lower<'a> {
             Some(&lo) => (lo, true),
             None => (v, false),
         };
+        if let Some(&xy) = self.ballots.get(&lo) {
+            return Ok(if high { xy.1 } else { xy.0 });
+        }
         let &m = self.x.st.masks.get(&lo).ok_or(LANE_MASK)?;
         // A mask that holds lanes outside EXEC where it is written (the complement of one,
         // say) is the ballot of the lanes that are there: all of them, where two exchanging
@@ -3502,6 +3540,15 @@ impl<'a> Lower<'a> {
         let whole = self.twin.is_some()
             || self.exchange.is_some() && !self.local && made.is_none_or(|b| self.all_lanes(b));
         if !self.x.st.active.contains(&lo) && !whole {
+            // A pure scalar bitwise/move instruction tagged as a mask (e.g. a packed
+            // integer whose register joined a lane mask on another path, or the complement
+            // of an active mask) can be evaluated directly from its scalar/mask operands.
+            if let Some(b) = made
+                && let Some(xy) = self.mask_sop_dword(lo, b)
+            {
+                self.ballots.insert(lo, xy);
+                return Ok(if high { xy.1 } else { xy.0 });
+            }
             if self.exchange.is_some() && !self.local {
                 need(made.unwrap_or(0));
             }
@@ -3568,6 +3615,176 @@ impl<'a> Lower<'a> {
             }
         };
         Ok(if high { y } else { x })
+    }
+
+    /// Evaluates a non-EXEC scalar bitwise/move instruction tagged in `st.masks`
+    /// directly as 32-bit or 64-bit data when its operands are already numeric
+    /// values or evaluable masks (e.g. `s_not` of an active mask, or an integer
+    /// bit-pack whose input phi had a mask on another path).
+    fn mask_sop_dword(&mut self, lo: Value, made: usize) -> Option<(V, V)> {
+        let inst = self.x.p.blocks[made]
+            .insts
+            .iter()
+            .find(|i| i.writes.iter().any(|&(_, w)| w == lo))?;
+        if inst.write(Reg::S(EXEC)).is_some() {
+            return None;
+        }
+        let Fields::Sop {
+            dst: Some(Operand::Scalar { code, .. }),
+            src,
+            ..
+        } = &inst.fields
+        else {
+            return None;
+        };
+        if inst.write(Reg::S(*code)) != Some(lo) {
+            return None;
+        }
+        let rest = inst.name().strip_prefix("s_")?;
+        let (op, wide) = if let Some(op) = rest.strip_suffix("_b32") {
+            (op, false)
+        } else if let Some(op) = rest.strip_suffix("_b64") {
+            (op, true)
+        } else {
+            return None;
+        };
+        if !matches!(
+            op,
+            "mov"
+                | "not"
+                | "and"
+                | "or"
+                | "xor"
+                | "andn2"
+                | "orn2"
+                | "andn1"
+                | "orn1"
+                | "nand"
+                | "nor"
+                | "xnor"
+                | "cselect"
+        ) {
+            return None;
+        }
+        let cond = if op == "cselect" {
+            let scc = inst.read(Reg::Scc)?;
+            match self.vals.get(&scc).copied() {
+                Some(Val::Bit(b)) => Some(b),
+                _ => return None,
+            }
+        } else {
+            None
+        };
+        let at = if made == self.cur_ir {
+            self.cur
+        } else {
+            self.tail[made]?
+        };
+        if !self.balloting.insert(lo) {
+            return None;
+        }
+        let mut phi_reads = Vec::new();
+        let eval_half = |l: &mut Self, idx: usize, h: u8, phis: &mut Vec<Value>| -> Option<V> {
+            match src.get(idx)? {
+                Operand::Scalar { code: NULL, .. } => Some(l.s.m.i32(0)),
+                Operand::Const(k) => {
+                    let x = crate::resource::inline(*k)?;
+                    let v = if h == 0 {
+                        x
+                    } else if (x as i32) < 0 {
+                        u32::MAX
+                    } else {
+                        0
+                    };
+                    Some(l.s.m.i32(v))
+                }
+                Operand::Literal(x) => Some(l.s.m.i32(if h == 0 { *x } else { 0 })),
+                Operand::Scalar { code, .. } => {
+                    let sv = inst.read(Reg::S(code + h))?;
+                    if let Some(&Val::I32(x)) = l.vals.get(&sv) {
+                        if l.phi_at.contains_key(&sv) {
+                            phis.push(sv);
+                        }
+                        return Some(x);
+                    }
+                    if let Some(&(param, dword)) = l.params.get(&sv) {
+                        let val = l.user(param, dword);
+                        l.vals.insert(sv, val);
+                        if let Val::I32(x) = val {
+                            return Some(x);
+                        }
+                    }
+                    if l.x.st.masks.contains_key(&sv) || l.x.st.highs.contains_key(&sv) {
+                        return l.mask_dword(sv).ok();
+                    }
+                    None
+                }
+                _ => None,
+            }
+        };
+        let eval_word = |l: &mut Self, h: u8, phis: &mut Vec<Value>| -> Option<V> {
+            let a = eval_half(l, 0, h, phis)?;
+            let inv = |l: &mut Self, x: V| {
+                let all = l.s.m.i32(u32::MAX);
+                l.s.m.bin(at, Bin::Xor, x, all)
+            };
+            if op == "mov" {
+                return Some(a);
+            }
+            if op == "not" {
+                return Some(inv(l, a));
+            }
+            let b = eval_half(l, 1, h, phis)?;
+            Some(match op {
+                "and" => l.s.m.bin(at, Bin::And, a, b),
+                "or" => l.s.m.bin(at, Bin::Or, a, b),
+                "xor" => l.s.m.bin(at, Bin::Xor, a, b),
+                "andn2" => {
+                    let nb = inv(l, b);
+                    l.s.m.bin(at, Bin::And, a, nb)
+                }
+                "orn2" => {
+                    let nb = inv(l, b);
+                    l.s.m.bin(at, Bin::Or, a, nb)
+                }
+                "andn1" => {
+                    let na = inv(l, a);
+                    l.s.m.bin(at, Bin::And, na, b)
+                }
+                "orn1" => {
+                    let na = inv(l, a);
+                    l.s.m.bin(at, Bin::Or, na, b)
+                }
+                "nand" => {
+                    let r = l.s.m.bin(at, Bin::And, a, b);
+                    inv(l, r)
+                }
+                "nor" => {
+                    let r = l.s.m.bin(at, Bin::Or, a, b);
+                    inv(l, r)
+                }
+                "xnor" => {
+                    let r = l.s.m.bin(at, Bin::Xor, a, b);
+                    inv(l, r)
+                }
+                "cselect" => l.s.m.select(at, cond?, a, b),
+                _ => return None,
+            })
+        };
+        let res = (|| {
+            let x = eval_word(self, 0, &mut phi_reads)?;
+            let y = if wide {
+                eval_word(self, 1, &mut phi_reads)?
+            } else {
+                self.s.m.i32(0)
+            };
+            Some((x, y))
+        })();
+        self.balloting.remove(&lo);
+        if res.is_some() {
+            self.read_phis.extend(phi_reads);
+        }
+        res
     }
 
     // ---- operands ----
@@ -6405,6 +6622,13 @@ impl<'a> Lower<'a> {
 
     fn scc_in(&mut self, inst: &Inst) -> Result<V, Why> {
         let v = inst.read(Reg::Scc).ok_or("an unread SCC")?;
+        if matches!(self.vals.get(&v), Some(Val::Missing(_)) | None)
+            && self.x.st.scc_some.contains_key(&v)
+        {
+            let x = self.scc_some(v)?;
+            self.vals.insert(v, Val::Bit(x));
+            return Ok(x);
+        }
         match self.get(v)? {
             Val::Bit(x) => Ok(x),
             _ => Err("SCC without a value"),
@@ -8649,6 +8873,12 @@ impl<'a> Lower<'a> {
                 Ok(())
             }
             "v_readlane_b32" => {
+                if let (Some(src0), Some(src1)) = (v.src.first(), v.src.get(1))
+                    && let Some(sh) = self.section_lane_shape(inst, src0, src1)
+                {
+                    let r = self.shape(sh, false)?;
+                    return int(self, r);
+                }
                 let (a, lane) = (s(self, 0)?, s(self, 1)?);
                 // A computed lane in a pixel or vertex program is a host lane
                 // (from a mask or `v_mbcnt`); a constant one is the console's.

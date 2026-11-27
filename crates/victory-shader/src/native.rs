@@ -1212,7 +1212,8 @@ pub fn fspx_sections_program(
         Some(l) if agrees(&l) => l,
         _ => derived,
     };
-    let wave64 = code_is_wave64(code);
+    // `PACKET_FLAGS` bit 4 (`PACKET_WAVE32`) carries the wave size directly, as in `fspx_program`.
+    let wave64 = u16_at(regs, PACKET_FLAGS)? & PACKET_WAVE32 == 0;
     let granule = if wave64 { 4 } else { 8 };
     let vgprs = ((rsrc1 & 0x3F) as u16 + 1) * granule;
     Ok(NativeProgram {
@@ -1261,28 +1262,6 @@ fn packed_layout(rts0: &[u8], user_sgprs: u8) -> Option<Vec<RootParam>> {
         next += sgprs;
     }
     (next <= u32::from(user_sgprs)).then_some(out)
-}
-
-/// Whether code moves `exec` or `vcc` as 64-bit values (wave64), which a
-/// wave32 program never does.
-fn code_is_wave64(code: &[u8]) -> bool {
-    let Ok(insts) = crate::gfx10::decode(code) else {
-        return false;
-    };
-    let (mut wide, mut narrow) = (0, 0);
-    for i in &insts {
-        let Some(name) = i.name() else { continue };
-        let text = i.text(true);
-        if !(text.contains("exec") || text.contains("vcc")) {
-            continue;
-        }
-        if name.ends_with("_b64") {
-            wide += 1;
-        } else if name.ends_with("_b32") && (text.contains("exec_lo") || text.contains("vcc_lo")) {
-            narrow += 1;
-        }
-    }
-    wide > narrow
 }
 
 /// For entries already sized by `as_chunks`.
@@ -1891,6 +1870,33 @@ mod tests {
                 (Err(a), Err(Malformed(b))) => assert_eq!(a, b),
                 _ => panic!("the readers disagree on {data:?}"),
             }
+        }
+    }
+
+    #[test]
+    fn fspx_sections_program_uses_packet_wave32_flag() {
+        // Wave64 code that uses `vcc_lo` as a 32-bit scalar scratch register:
+        // packet flags (bit 4) must still decide wave64 rather than instruction counts.
+        let code: Vec<u8> = [
+            0xBEEA_0300_u32, // s_mov_b32 vcc_lo, s0
+            0xBEEA_0301,     // s_mov_b32 vcc_lo, s1
+            0xBF81_0000,     // s_endpgm
+        ]
+        .iter()
+        .flat_map(|w| w.to_le_bytes())
+        .collect();
+        let mut meta = vec![0u8; 0x18];
+        meta[0..4].copy_from_slice(&0x403u32.to_le_bytes());
+
+        for wave32 in [false, true] {
+            let mut regs = vec![0u8; 0x1c];
+            regs[PACKET_THREADS..PACKET_THREADS + 2].copy_from_slice(&64u16.to_le_bytes());
+            regs[PACKET_THREADS + 2..PACKET_THREADS + 4].copy_from_slice(&1u16.to_le_bytes());
+            regs[PACKET_THREADS + 4..PACKET_THREADS + 6].copy_from_slice(&1u16.to_le_bytes());
+            let flags: u16 = if wave32 { PACKET_WAVE32 } else { 0 };
+            regs[PACKET_FLAGS..PACKET_FLAGS + 2].copy_from_slice(&flags.to_le_bytes());
+            let p = fspx_sections_program(&[(0, &regs), (6, &code), (7, &meta)], None).unwrap();
+            assert_eq!(p.wave64, !wave32);
         }
     }
 }

@@ -207,6 +207,22 @@ impl<'a> Lower<'a> {
         };
         match inst.name() {
             "v_readlane_b32" => {
+                if let Fields::Valu(v) = &inst.fields
+                    && let (Some(src0), Some(src1)) = (v.src.first(), v.src.get(1))
+                    && let Some(sh) = self.section_lane_shape(inst, src0, src1)
+                {
+                    use super::super::wave::Shape;
+                    let [r, _] = match sh {
+                        Shape::Active(..) | Shape::Prefix(..) => self.paired_shape(sh)?,
+                        Shape::K(_) | Shape::Value(_) | Shape::Masked(..) => {
+                            self.both(|l| l.shape(sh, false))?
+                        }
+                        Shape::ActiveF64(..) => return Err("a paired FP64 reduction"),
+                    };
+                    self.write_i(inst, r, None)?;
+                    self.mirror(inst);
+                    return Ok(());
+                }
                 // the lane: a scalar or a constant
                 if inst.reads.iter().any(|r| self.lane_scalars.contains(&r.1)) {
                     return Err("a paired lane read with a lane-varying scalar index");

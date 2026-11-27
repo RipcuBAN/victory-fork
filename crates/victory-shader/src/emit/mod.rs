@@ -770,6 +770,15 @@ fn emit_any(
                 }
             }
         }
+        // Last resort before refusing a wave64 compute program on a 32-lane host:
+        // paired Wave64 (exact, two console lanes per host thread).
+        if !pairs_on && std::env::var_os("VICTORY_WAVE_PAIRS").is_none_or(|v| v != "0") {
+            let again = paired(c, native, p);
+            report("paired Wave64 (last)", &again);
+            if done(&again) {
+                return again.map(|(shader, _)| shader);
+            }
+        }
     }
     // SCC of a mask operation joined with a scalar test behind a per-lane skip (the 32-lane
     // trace programs): right once the wave takes that skip together ([`widen`]; the

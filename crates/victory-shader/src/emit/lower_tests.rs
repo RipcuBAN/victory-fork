@@ -938,3 +938,82 @@ fn a_compressed_export_is_unpacked_only_for_pieces() {
         );
     }
 }
+
+#[test]
+fn mask_sop_dword_lowers_complement_of_active_mask_as_data() {
+    // v_cmp_eq_u32 s1, 0, v0; s_not_b32 s2, s1; v_mov_b32 v1, s2; ds_write_b32 v0, v1
+    let words = [
+        0xD4C2_0001_u32,
+        0x0002_0080, // v_cmp_eq_u32 s1, 0, v0
+        0xBE82_0701, // s_not_b32 s2, s1
+        0x7E02_0202, // v_mov_b32 v1, s2
+        0x3408_0082, // v_lshlrev_b32 v4, 2, v0
+        0xD834_0000,
+        0x0000_0104, // ds_write_b32 v4, v1
+        S_ENDPGM,
+    ];
+    lowers(&words, 1 << 15).expect("complement of active mask must lower as data");
+}
+
+#[test]
+fn scc_some_lowers_as_data_operand_in_non_branch() {
+    // v_cmp_eq_u32 s1, 0, v0; s_and_b32 s1, s1, exec_lo; v_mov_b32 v1, src_scc; ds_write_b32
+    let words = [
+        0xD4C2_0001_u32,
+        0x0002_0080, // v_cmp_eq_u32 s1, 0, v0
+        0x8701_7E01, // s_and_b32 s1, s1, exec_lo (sets SCC = some lane set)
+        0x7E02_02FD, // v_mov_b32 v1, src_scc
+        0x3408_0082, // v_lshlrev_b32 v4, 2, v0
+        0xD834_0000,
+        0x0000_0104, // ds_write_b32 v4, v1
+        S_ENDPGM,
+    ];
+    lowers(&words, 1 << 15).expect("src_scc from mask op must lower via scc_some");
+}
+
+#[test]
+fn thread_ticket_skips_when_lds_is_full_32kb() {
+    // 64-thread wave32 compute shader with console_lanes (v_mbcnt) and 32,768 B LDS (64 * 512 B).
+    let words = [
+        0xD765_0001_u32,
+        0x0001_00C1, // v_mbcnt_lo_u32_b32 v1, -1, 0
+        0x3408_0082, // v_lshlrev_b32 v4, 2, v0
+        0xD834_0000,
+        0x0000_0104, // ds_write_b32 v4, v1
+        S_ENDPGM,
+    ];
+    let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 16,
+        layout: vec![],
+        used: vec![],
+        io: StageIo::Cs(ComputeIo {
+            rsrc2: 64 << 15, // 32,768 bytes (8,192 dwords)
+            threads: [64, 1, 1],
+        }),
+        code,
+    };
+    let p = ir::build(&native.code, false, 16).unwrap();
+    let st = structure::structure(&p).unwrap();
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+    let io = io::raise(&p, &native).unwrap();
+    let lowered = lower(&Parts {
+        native: &native,
+        p: &p,
+        st: &st,
+        io: &io,
+        res: &res,
+        inputs: vec![],
+        outputs: vec![],
+        prims: vec![],
+        mesh_stride: 0,
+    })
+    .unwrap();
+    assert!(
+        lowered.lds_dwords <= 8192,
+        "LDS dwords {} exceeded 32 KiB limit",
+        lowered.lds_dwords
+    );
+}
