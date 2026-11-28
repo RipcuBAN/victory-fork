@@ -105,7 +105,8 @@ pub fn run(
         show(name, dll.bind_imports(&with_dlls, policy)?);
     }
     let exe_name = exe.file_name().unwrap_or_default().to_string_lossy();
-    show(&exe_name, image.bind_imports(&with_dlls, policy)?);
+    let interposed = victory_hle::modules::fidelityfx::Interpose { inner: &with_dlls };
+    show(&exe_name, image.bind_imports(&interposed, policy)?);
     // Renderer port #2 (VICTORY_PORT_DESCRIPTORS=1, avatarmanz 9997d25): the title's
     // stores of descriptor records tell the layer their slots.
     #[cfg(windows)]

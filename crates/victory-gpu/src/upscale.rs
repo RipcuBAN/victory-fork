@@ -70,40 +70,69 @@ extern "system" fn dispatch(context: *mut c_void, description: *const u8) -> u32
         }
         return hand_on(context, description);
     }
-    // An upscale description (`ffxDispatchDescUpscale`): header 16 bytes,
-    // the list, seven resources of 48 bytes (the pointer first), then the
-    // jitter and motion scale, the render size and the upscale size.
-    const LIST: usize = 16;
-    const COLOUR: usize = 24;
-    const OUTPUT: usize = 24 + 6 * 48;
-    const RENDER: usize = OUTPUT + 48 + 16;
-    const LEN: usize = RENDER + 16;
-    // SAFETY: an upscale description is longer than this.
+    // An upscale description (`ffxDispatchDescUpscale`, 0x1b0 bytes): header 16
+    // bytes, list, seven resources of 48 bytes, jitter, motion scale, render
+    // size, upscale size, sharpening, frame_time_delta, pre_exposure, reset,
+    // camera near/far/fov/factor, flags.
+    const LIST: usize = 0x10;
+    const RESOURCES: usize = 0x18;
+    const JITTER: usize = 0x168;
+    const MOTION_SCALE: usize = 0x170;
+    const RENDER: usize = 0x178;
+    const FRAME_MS: usize = 0x190;
+    const PRE_EXPOSURE: usize = 0x194;
+    const RESET: usize = 0x198;
+    const NEAR: usize = 0x19c;
+    const FAR: usize = 0x1a0;
+    const FOV: usize = 0x1a4;
+    const LEN: usize = 0x1b0;
+    // SAFETY: an upscale description is 0x1b0 bytes.
     let bytes = unsafe { std::slice::from_raw_parts(description, LEN) };
     let word = |at: usize| u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]);
+    let float = |at: usize| f32::from_bits(word(at));
     let pointer = |at: usize| (u64::from(word(at)) | u64::from(word(at + 4)) << 32) as usize;
-    let (list, colour, output) = (pointer(LIST), pointer(COLOUR), pointer(OUTPUT));
+    let list = pointer(LIST);
+    let mut resources = [(std::ptr::null(), 0u32); 7];
+    for (i, slot) in resources.iter_mut().enumerate() {
+        let base = RESOURCES + i * 48;
+        *slot = (pointer(base) as crate::object::This, word(base + 40));
+    }
+    let colour = resources[0].0 as usize;
+    let output = resources[6].0 as usize;
     let render = [word(RENDER), word(RENDER + 4)];
     let size = [word(RENDER + 8), word(RENDER + 12)];
+    let output_size = if size == [0, 0] { [1920, 1080] } else { size };
     if call < 2 {
-        let words: Vec<String> = (0..LEN / 4).map(|i| format!("{:x}", word(4 * i))).collect();
         tracing::info!(
             list = format_args!("{list:#x}"),
             colour = format_args!("{colour:#x}"),
             output = format_args!("{output:#x}"),
             ?render,
-            ?size,
-            words = words.join(" "),
+            ?output_size,
             "the title's upscaler: an upscale dispatch"
         );
     }
-    let sane = |d: [u32; 2]| (1..=16384).contains(&d[0]) && (1..=16384).contains(&d[1]);
-    let drawn = list != 0
-        && colour != 0
-        && output != 0
-        && sane(render)
-        && sane(size)
-        && crate::list::upscale(list as crate::object::This, colour as crate::object::This, output as crate::object::This, render, size);
+    let up = crate::fsr_fg::Upscale {
+        context: context as usize,
+        list: list as crate::object::This,
+        resources,
+        camera: crate::fsr_fg::Camera {
+            jitter: [float(JITTER), float(JITTER + 4)],
+            motion_scale: [float(MOTION_SCALE), float(MOTION_SCALE + 4)],
+            render,
+            output: output_size,
+            near: float(NEAR),
+            far: float(FAR),
+            fov_y: float(FOV),
+            reset: bytes[RESET] != 0,
+            flags: crate::fsr_fg::FFX_DEPTH_INVERTED
+                | crate::fsr_fg::FFX_DEPTH_INFINITE
+                | crate::fsr_fg::FFX_MOTION_VECTORS_JITTER_CANCELLATION,
+        },
+        pre_exposure: float(PRE_EXPOSURE),
+        frame_ms: float(FRAME_MS),
+    };
+    let drawn = crate::fsr_fg::upscale_and_note(&up);
     if drawn {
         CALLS[1].fetch_add(1, Relaxed);
         // (the interface's "ok")

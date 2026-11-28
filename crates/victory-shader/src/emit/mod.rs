@@ -913,6 +913,13 @@ fn widen(
             return r;
         }
         let more: Vec<usize> = lower::branches_around_with_loop_exits(&st, &needs, native.wave64 && lower::host_max_wave() == 32 && lower::loop_exits_on())
+            .or_else(|| {
+                if native.wave64 && lower::host_max_wave() == 32 && lower::loop_exits_on() {
+                    lower::branches_around_with_loop_exits(&st, &needs, false)
+                } else {
+                    None
+                }
+            })
             .unwrap_or_default()
             .into_iter()
             .filter(|b| !wide.contains(b))
@@ -2644,5 +2651,20 @@ mod barycentric_tests {
         let [e0, e1] = exp_mrt0(4);
         let words = [0xC812_0000, e0, e1, S_ENDPGM];
         assert!(pixel(&words, PERSP_CENTER).is_err());
+    }
+
+    #[test]
+    fn pixel_sample_coverage_system_input_validates() {
+        // SPI_PS_INPUT_ADDR with PERSP_CENTER (bit 1) + SAMPLE_COVERAGE_ENA (bit 14):
+        // v0..v1 = barycentrics, v2 = sample coverage mask.
+        let [e0, e1] = exp_mrt0(3);
+        let words = [
+            0x7E06_0D02, // v_cvt_f32_u32 v3, v2
+            e0,
+            e1,
+            S_ENDPGM,
+        ];
+        let shader = pixel(&words, PERSP_CENTER | (1 << 14)).expect("sample coverage pixel shader");
+        validate(&shader);
     }
 }

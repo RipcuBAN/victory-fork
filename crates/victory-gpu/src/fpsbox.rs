@@ -101,6 +101,9 @@ fn glyph(c: char) -> [u8; 7] {
         'U' => [0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110],
         'V' => [0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01010, 0b00100],
         'W' => [0b10001, 0b10001, 0b10001, 0b10101, 0b10101, 0b11011, 0b10001],
+        'X' => [0b10001, 0b01010, 0b00100, 0b00100, 0b00100, 0b01010, 0b10001],
+        '(' => [0b00010, 0b00100, 0b01000, 0b01000, 0b01000, 0b00100, 0b00010],
+        ')' => [0b01000, 0b00100, 0b00010, 0b00010, 0b00010, 0b00100, 0b01000],
         _ => [0; 7],
     }
 }
@@ -123,7 +126,16 @@ const RATE_COLUMNS: usize = 10;
 fn lines(tenths: u32, stats: Option<crate::stats::Stats>, card: Option<(u64, u64)>) -> Vec<String> {
     let gb = |mb: f64| mb / 1024.0;
     let mut out = Vec::with_capacity(6);
-    out.push(if tenths > 0 { format!("{}  {:.0} MS", text(tenths), 10_000.0 / f64::from(tenths)) } else { text(tenths) });
+    out.push(if tenths > 0 {
+        let base = format!("{}  {:.0} MS", text(tenths), 10_000.0 / f64::from(tenths));
+        if crate::fsr_fg::shown_per_frame() == Some(2) {
+            format!("{base} (FGX2)")
+        } else {
+            base
+        }
+    } else {
+        text(tenths)
+    });
     match stats {
         Some(s) => {
             out.push(format!("CPU {:.0}%  GAME {:.1} CORES", s.cpu_all, s.cores));

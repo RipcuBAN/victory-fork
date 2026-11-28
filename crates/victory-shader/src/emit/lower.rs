@@ -2801,6 +2801,13 @@ impl<'a> Lower<'a> {
             // The console code tests it against 0 (`v_cmp_ne_u32`), as the
             // host's value can be.
             Input::FrontFace => (13, 0),
+            Input::SampleCoverage => {
+                let entry = self.s.entry;
+                return Val::I32(
+                    self.s
+                        .op(entry, "coverage.i32", Attr::ReadNone, self.s.t.i32, 91, &[]),
+                );
+            }
             Input::ThreadIdInGroup(c) => return self.thread_id(c),
             Input::GroupId(c) => return self.compute_id("groupId.i32", 94, c),
             Input::GroupInfo => return Val::Missing("the thread-group info SGPR"),

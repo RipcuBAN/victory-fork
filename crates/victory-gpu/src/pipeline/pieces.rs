@@ -582,6 +582,12 @@ fn state_of(g: &Graphics) -> Result<GraphicsState, Refusal> {
         // inverse, destination alpha and its inverse, destination colour
         // and its inverse, source alpha saturated
         0..=10 => Some(D3D12_BLEND(v as i32 + 1)),
+        13 | 15 => Some(D3D12_BLEND_BLEND_FACTOR),
+        14 | 16 => Some(D3D12_BLEND_INV_BLEND_FACTOR),
+        17 => Some(D3D12_BLEND_SRC1_COLOR),
+        18 => Some(D3D12_BLEND_INV_SRC1_COLOR),
+        19 => Some(D3D12_BLEND_SRC1_ALPHA),
+        20 => Some(D3D12_BLEND_INV_SRC1_ALPHA),
         _ => None,
     };
     // The alpha channel has no colour to blend with: the hardware reads a
@@ -595,6 +601,8 @@ fn state_of(g: &Graphics) -> Result<GraphicsState, Refusal> {
             D3D12_BLEND_INV_SRC_COLOR => D3D12_BLEND_INV_SRC_ALPHA,
             D3D12_BLEND_DEST_COLOR => D3D12_BLEND_DEST_ALPHA,
             D3D12_BLEND_INV_DEST_COLOR => D3D12_BLEND_INV_DEST_ALPHA,
+            D3D12_BLEND_SRC1_COLOR => D3D12_BLEND_SRC1_ALPHA,
+            D3D12_BLEND_INV_SRC1_COLOR => D3D12_BLEND_INV_SRC1_ALPHA,
             other => other,
         })
     };
@@ -1096,9 +1104,20 @@ mod tests {
             (D3D12_STENCIL_OP_INVERT, D3D12_COMPARISON_FUNC_NOT_EQUAL)
         );
         assert_eq!(s.depth.DepthFunc, D3D12_COMPARISON_FUNC_ALWAYS);
-        // A factor outside the table, and masks that differ by face.
+        // Constant blend factor (13..=16) and dual-source (17..=20) map cleanly;
+        // a factor outside the table (e.g. 25) is refused.
+        let mut factor_blend = packet.clone();
+        put(&mut factor_blend, 0xd0, (over & !0x1f) | 13);
+        assert_eq!(
+            state_of(&Graphics::parse(&factor_blend, &state_piece(), false).unwrap())
+                .unwrap()
+                .blend
+                .RenderTarget[0]
+                .SrcBlend,
+            D3D12_BLEND_BLEND_FACTOR
+        );
         let mut odd = packet.clone();
-        put(&mut odd, 0xd0, over | 13);
+        put(&mut odd, 0xd0, (over & !0x1f) | 25);
         assert!(state_of(&Graphics::parse(&odd, &state_piece(), false).unwrap()).is_err());
         let mut faces = packet.clone();
         put(&mut faces, 0xc4, 1 << 24);
