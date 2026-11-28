@@ -7210,7 +7210,7 @@ impl<'a> Lower<'a> {
             let at = self.begin_guarded(Some(is_buffer));
             let h = self.handle(site, src, false, (11, 0))?;
             let mut raw = Vec::new();
-            let wide = Self::wide_loads();
+            let wide = count > 1 && Self::wide_loads();
             if wide {
                 let dwords = self.raw_dwords(h, addr, count, true);
                 raw.extend(dwords.into_iter().map(|x| (x, zero)));
@@ -7253,7 +7253,7 @@ impl<'a> Lower<'a> {
         }
         if matches!(kind, Some(u) if u.kind == ResourceType::Srv) {
             let h = self.handle(site, src, false, (11, 0))?;
-            if Self::wide_loads() {
+            if count > 1 && Self::wide_loads() {
                 for (k, x) in self.raw_dwords(h, addr, count, !matches!(src, Source::Built { .. })).into_iter().enumerate() {
                     self.write(inst, Reg::S(code + k as u8), x, None);
                 }

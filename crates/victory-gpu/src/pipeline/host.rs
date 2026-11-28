@@ -785,6 +785,10 @@ impl HostPipeline {
             params.extend(crate::launch::params());
             [first, first + 1, first + 2]
         });
+        // Static samplers take their places in the driver's table in one kept
+        // order across runs (`sampler_order`), avoiding 3-10 s driver cache
+        // misses on multi-sampler compute pipelines at startup.
+        super::sampler_order::before(&host.device, &samplers);
         let made = match root_signature(&host.device, &params, &samplers, compute.is_some()) {
             Err(e) if let Some([first, ..]) = launch_roots => {
                 // Over the root signature's 64 words with them, say: this
