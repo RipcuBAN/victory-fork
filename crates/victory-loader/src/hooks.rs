@@ -122,30 +122,42 @@ fn render_scale_patches(base: usize, scale: f32, fsr: bool) -> Vec<OwnedPatch> {
     if !fsr {
         return patches;
     }
-    match FSR_SCALES.iter().find(|(v, _)| (v - scale).abs() < 1e-3) {
-        Some(&(_, constant)) => {
-            // vmovss xmm0, [rip + disp32]; the next instruction is at +8.
-            const LOAD: usize = 0x28ef6b2;
-            let disp = (constant as i64 - (LOAD as i64 + 8)) as i32;
-            let mut new = vec![0xC5, 0xFA, 0x10, 0x05];
-            new.extend_from_slice(&disp.to_le_bytes());
-            patches.push(OwnedPatch {
-                what: "render scale: FSR scale",
-                rva: LOAD,
-                expect: vec![0xC5, 0xFA, 0x10, 0x05, 0xA2, 0xE2, 0x86, 0x03],
-                new,
-            });
-            patches.push(OwnedPatch {
-                what: "render scale: FSR maximum = scaled size",
-                rva: 0x6300ba8,
-                expect: ((base + 0x28ef6f0) as u64).to_le_bytes().to_vec(),
-                new: ((base + 0x28ef680) as u64).to_le_bytes().to_vec(),
-            });
-        }
-        None => tracing::warn!(
+    // The float the first patch above writes into the own upscaler's minimum
+    // is a constant of our own, and FSR's load could be pointed at it for a
+    // scale this build has no float for. Measured 29-11: `VICTORY_RENDER_SCALE=1.0`
+    // (native) done that way dies at once in the title's fatal-error path
+    // (`0x80000003` at `+0x2219650`), so only the build's own constants are
+    // used: 0.5, 0.4, 1/3 and 0.75.
+    let Some(&(_, constant)) = FSR_SCALES.iter().find(|(v, _)| (v - scale).abs() < 1e-3) else {
+        tracing::warn!(
             scale,
             "no FSR constant for this scale (0.5, 0.4, 1/3, 0.75); FSR keeps its own (use {OWN_UPSCALER_ENV}=1)"
-        ),
+        );
+        return patches;
+    };
+    {
+        // vmovss xmm0, [rip + disp32]; the next instruction is at +8.
+        const LOAD: usize = 0x28ef6b2;
+        let disp = (constant as i64 - (LOAD as i64 + 8)) as i32;
+        let mut new = vec![0xC5, 0xFA, 0x10, 0x05];
+        new.extend_from_slice(&disp.to_le_bytes());
+        patches.push(OwnedPatch {
+            what: "render scale: FSR scale",
+            rva: LOAD,
+            expect: vec![0xC5, 0xFA, 0x10, 0x05, 0xA2, 0xE2, 0x86, 0x03],
+            new,
+        });
+        // `VICTORY_FSR_MAX_PATCH=0`: the scale only; FSR keeps its own
+        // maximum (the title's targets stay shipping-sized).
+        if std::env::var_os("VICTORY_FSR_MAX_PATCH").is_some_and(|v| v == "0") {
+            return patches;
+        }
+        patches.push(OwnedPatch {
+            what: "render scale: FSR maximum = scaled size",
+            rva: 0x6300ba8,
+            expect: ((base + 0x28ef6f0) as u64).to_le_bytes().to_vec(),
+            new: ((base + 0x28ef680) as u64).to_le_bytes().to_vec(),
+        });
     }
     patches
 }

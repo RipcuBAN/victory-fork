@@ -141,6 +141,17 @@ static SHADER_HEAPS: std::sync::RwLock<Vec<(u64, u64, usize)>> = std::sync::RwLo
 #[cfg(windows)]
 static SYNCING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// Calls `f` with the shader-visible [`Heap`] registered at `at` while holding
+/// the read lock on [`SHADER_HEAPS`], if it is still live.
+#[cfg(windows)]
+pub(crate) fn with_heap<R>(at: usize, f: impl FnOnce(&Heap) -> R) -> Option<R> {
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    heaps.iter().any(|&(_, _, h)| h == at).then(|| {
+        // SAFETY: registered heaps are live while `SHADER_HEAPS` holds them.
+        f(unsafe { &*(at as *const Heap) })
+    })
+}
+
 /// The shader-visible heap holding `handle`, and the descriptor's index.
 #[cfg(windows)]
 fn shader_slot<'a>(handle: u64) -> Option<(&'a Heap, u32)> {
@@ -1203,6 +1214,8 @@ static WAITING: std::sync::Mutex<std::collections::BTreeMap<usize, Vec<u64>>> =
 /// Textures given their host copy since [`make_waiting`] last ran.
 #[cfg(windows)]
 static MADE_LATE: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+#[cfg(windows)]
+static HAS_MADE_LATE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Title texture `resource` was given its host copy (called under that
 /// texture's own lock: nothing else is locked here).
@@ -1212,6 +1225,7 @@ pub(crate) fn texture_made(resource: usize) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .push(resource);
+    HAS_MADE_LATE.store(true, std::sync::atomic::Ordering::Release);
 }
 
 /// The slot at `handle` was written with a view of texture `resource`,
@@ -1244,7 +1258,14 @@ fn wait_for(resource: usize, handle: u64) {
 /// the thread that submits: a slot is read when a list runs.
 #[cfg(windows)]
 pub(crate) fn make_waiting() {
-    let made = std::mem::take(&mut *MADE_LATE.lock().unwrap_or_else(|e| e.into_inner()));
+    if !HAS_MADE_LATE.load(std::sync::atomic::Ordering::Acquire) {
+        return;
+    }
+    let made = {
+        let mut guard = MADE_LATE.lock().unwrap_or_else(|e| e.into_inner());
+        HAS_MADE_LATE.store(false, std::sync::atomic::Ordering::Release);
+        std::mem::take(&mut *guard)
+    };
     for resource in made {
         let handles = WAITING
             .lock()

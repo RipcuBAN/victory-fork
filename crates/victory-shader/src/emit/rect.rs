@@ -81,43 +81,68 @@ fn build(mut outputs: Vec<SigElement>, ps_inputs: &[SigElement]) -> Result<Vec<u
         // outputs; a geometry shader's inputs carry the same modes.
         e.interp = match (e.kind, e.comp) {
             (3, _) => 4,
+            (13, _) => 1,
             (0 | 6 | 7, 9) => 2,
             (0, _) => 1,
             _ => 0,
         };
         e.usage = (1 << e.cols) - 1;
     }
+    super::shader::align_row_interp(&mut outputs, false);
     let mut s = Shader::new(false);
     s.geometry = Some(Geometry {
         max_vertices: VERTICES,
     });
     s.inputs = outputs.clone();
-    // The primitive id the pixel shader declares, as one more output.
-    let wanted = ps_inputs
-        .iter()
-        .find(|e| e.kind == 10 && e.row.is_some())
-        .filter(|_| !outputs.iter().any(|o| o.kind == 10));
-    let primitive = match wanted {
-        Some(e) => {
-            // Alone in its columns, and in a row of constant elements.
-            let clash = outputs.iter().any(|o| {
-                let overlap = o.col < e.col + e.cols && e.col < o.col + o.cols;
-                o.row == e.row && (o.interp != 1 || overlap)
-            });
-            if clash {
-                return Err(unsupported(
-                    "a rectangle list whose primitive id shares a register with a vertex output",
-                ));
-            }
-            outputs.push(SigElement {
-                interp: 1,
-                usage: (1 << e.cols) - 1,
-                ..e.clone()
-            });
-            Some(outputs.len() - 1)
+    // Match GS output interpolation modes to PS input interpolation modes
+    // on registers the pixel shader reads (e.g. `noperspective` = 4 or
+    // `nointerpolation` = 1), so D3D12 stage linkage never rejects the GS.
+    for o in &mut outputs {
+        if o.kind != 0 || o.comp != 9 {
+            continue;
         }
-        None => None,
-    };
+        if let Some(p) = ps_inputs.iter().find(|p| {
+            p.row == o.row
+                && p.row.is_some()
+                && p.col < o.col + o.cols
+                && o.col < p.col + p.cols
+                && p.interp != 0
+        }) {
+            o.interp = match p.interp {
+                1 => 1,
+                4 | 5 | 7 => 4,
+                _ => 2,
+            };
+        }
+    }
+    super::shader::align_row_interp(&mut outputs, false);
+    // System values the pixel shader declares that a geometry stage emits
+    // (`SV_PrimitiveID` = 10, `SV_RenderTargetArrayIndex` = 4, `SV_ViewportArrayIndex` = 5).
+    let mut sys_outputs: Vec<(usize, u8)> = Vec::new();
+    for kind in [10u8, 4, 5] {
+        let Some(e) = ps_inputs
+            .iter()
+            .find(|e| e.kind == kind && e.row.is_some())
+            .filter(|_| !outputs.iter().any(|o| o.kind == kind))
+        else {
+            continue;
+        };
+        let clash = outputs.iter().any(|o| {
+            let overlap = o.col < e.col + e.cols && e.col < o.col + o.cols;
+            o.row == e.row && (o.interp != 1 || overlap)
+        });
+        if clash {
+            return Err(unsupported(
+                "a rectangle list whose system output shares a register with a vertex output",
+            ));
+        }
+        outputs.push(SigElement {
+            interp: 1,
+            usage: (1 << e.cols) - 1,
+            ..e.clone()
+        });
+        sys_outputs.push((outputs.len() - 1, kind));
+    }
     let scalars: u32 = outputs.iter().map(|e| u32::from(e.cols)).sum();
     if scalars * VERTICES > MAX_SCALARS {
         return Err(unsupported(
@@ -203,11 +228,17 @@ fn build(mut outputs: Vec<SigElement>, ps_inputs: &[SigElement]) -> Result<Vec<u
         emitted.push(out);
     }
 
-    // The rectangle's number: the triangle's, three vertices a rectangle.
-    let mut number = None;
-    if let Some(id) = primitive {
-        let n = s.op(b, "primitiveID.i32", Attr::ReadNone, s.t.i32, 108, &[]);
-        number = Some((id, n));
+    // System values emitted per vertex: primitiveID for SV_PrimitiveID, 0 for
+    // SV_RenderTargetArrayIndex / SV_ViewportArrayIndex when VS didn't export them.
+    let mut sys_vals: Vec<(usize, u8, V)> = Vec::new();
+    for (id, kind) in sys_outputs {
+        let col = s.outputs[id].col;
+        let v = if kind == 10 {
+            s.op(b, "primitiveID.i32", Attr::ReadNone, s.t.i32, 108, &[])
+        } else {
+            s.m.i32(0)
+        };
+        sys_vals.push((id, col, v));
     }
     let stream = s.m.i8(0);
     for vertex in 0..VERTICES as usize {
@@ -227,7 +258,7 @@ fn build(mut outputs: Vec<SigElement>, ps_inputs: &[SigElement]) -> Result<Vec<u
                 s.op(b, name, Attr::NoUnwind, s.t.void, 5, &args);
             }
         }
-        if let Some((id, n)) = number {
+        for &(id, _col, n) in &sys_vals {
             let args = [s.m.i32(id as u32), s.m.i32(0), s.m.i8(0), n];
             s.op(b, "storeOutput.i32", Attr::NoUnwind, s.t.void, 5, &args);
         }

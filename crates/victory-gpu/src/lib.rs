@@ -41,6 +41,26 @@ mod drvwatch;
 #[cfg(windows)]
 mod fpsbox;
 #[cfg(windows)]
+mod menu;
+
+/// Set while the F1 settings menu is open (`menu.rs`): suppresses game keyboard
+/// and mouse-look input in `victory-hle` while navigating the menu.
+pub static SETTINGS_MENU_OPEN: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+static WC_NO_BACK_LIVE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+
+pub(crate) fn wc_no_back_live_override() -> Option<bool> {
+    let v = WC_NO_BACK_LIVE.load(std::sync::atomic::Ordering::Relaxed);
+    (v <= 1).then_some(v == 1)
+}
+
+pub(crate) fn set_wc_no_back_live(on: bool) {
+    WC_NO_BACK_LIVE.store(u8::from(on), std::sync::atomic::Ordering::Relaxed);
+}
+#[cfg(windows)]
+mod aside;
+#[cfg(windows)]
 mod stats;
 #[cfg(windows)]
 mod spread;
@@ -106,6 +126,8 @@ pub use host::on_failure;
 pub use upscale::hook as upscaler_dispatch;
 #[cfg(windows)]
 pub use inplace::{title_memory_freeing, title_memory_section, title_memory_view};
+#[cfg(windows)]
+pub use shadow::{title_memory_write_combined, title_memory_write_combined_freed};
 #[cfg(windows)]
 pub use watch::{
     title_memory_committed, title_memory_reading, title_memory_remapped, title_memory_remapping, title_memory_written,

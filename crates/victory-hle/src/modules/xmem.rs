@@ -119,6 +119,7 @@ fn virtual_alloc(
             0
         },
     };
+    let raw_protect = protect;
     let mut protect = match protect & HOST_PROTECTION {
         0 => PAGE_NOACCESS,
         p => p,
@@ -187,6 +188,12 @@ fn virtual_alloc(
         // caller's last byte can be in the next 64 KiB watch block.
         let start = if base.is_null() { at } else { base };
         on_commit(start as usize, size);
+        if raw_protect & 0x400 != 0 {
+            victory_gpu::title_memory_write_combined(start as usize, size);
+        }
+    } else if !at.is_null() && raw_protect & 0x400 != 0 {
+        let start = if base.is_null() { at } else { base };
+        victory_gpu::title_memory_write_combined(start as usize, size);
     }
     at
 }
@@ -344,6 +351,7 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
     // whole reservation, or a header-prefixed block.
     unsafe {
         if attributes & ALLOC_32BIT != 0 {
+            victory_gpu::title_memory_write_combined_freed(address as usize, 0);
             VirtualFree(address, 0, MEM_RELEASE);
             return;
         }

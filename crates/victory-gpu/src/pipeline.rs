@@ -391,6 +391,18 @@ pub(crate) fn builder_off(why: &'static str) {
     }
 }
 
+/// [`builder_runs`], and in this frame: with `VICTORY_BVH_EVERY=<n>` the
+/// builder's stages run (all of them) one frame in `n`; the structures of
+/// the last build serve the frames between, as the far field moves little.
+#[cfg(windows)]
+pub(crate) fn builder_this_frame() -> bool {
+    static EVERY: OnceLock<u64> = OnceLock::new();
+    let every = *EVERY.get_or_init(|| {
+        std::env::var("VICTORY_BVH_EVERY").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1).max(1)
+    });
+    builder_runs() && crate::frame::current() % every == 0
+}
+
 /// At a dispatch of a builder pipeline: whether the builder runs (see
 /// [`Builder`]).
 #[cfg(windows)]

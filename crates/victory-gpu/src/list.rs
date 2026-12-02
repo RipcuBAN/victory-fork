@@ -1546,6 +1546,13 @@ extern "system" fn set_pipeline(this: This, pipeline: This) {
 /// bottom of the pipe `(flags, control, address, size)`. Host lists order
 /// their own work and every submission is waited for, so there is nothing
 /// to do.
+///
+/// Names from the installed GDK 261000 header `xbox/include/gen9/d3d12_xs.h`:
+/// slots 129/130 (`SyncTopOfPipeX` / `SyncBottomOfPipeX`, 131/132 on the
+/// newer title lists) take exactly these four arguments. The observed
+/// `SizeInBytes` of `0xffffffffff00` is the header's
+/// `D3D12XBOX_FLUSH_RANGE_ALL`, with a null `BaseAddress`. No change to the
+/// no-op: the PC driver already orders and flushes this work.
 extern "system" fn sync(_: This, _flags: u32, _control: u32, _address: u64, _size: u64) {}
 
 /// Reset with console flags `(allocator, pipeline, flags)`; the flags only

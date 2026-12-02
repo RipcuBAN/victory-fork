@@ -35,27 +35,45 @@ use super::host::{GraphicsState, HostPipeline, TargetFormats};
 fn denied(shaders: &[Arc<Shader>]) -> Option<&str> {
     static LIST: OnceLock<std::collections::HashSet<String>> = OnceLock::new();
     let list = LIST.get_or_init(|| {
-        // `VICTORY_DENY_PIPELINES_FILE=<path>`: more hashes, any 16 hex
-        // digits in the file (one a line, say), with the list's own.
-        let file = std::env::var_os("VICTORY_DENY_PIPELINES_FILE")
-            .and_then(|path| std::fs::read_to_string(path).ok())
-            .unwrap_or_default();
-        let list: std::collections::HashSet<String> = std::env::var("VICTORY_DENY_PIPELINES")
-            .unwrap_or_default()
-            .split(|c: char| !c.is_ascii_hexdigit())
-            .chain(file.split(|c: char| !c.is_ascii_hexdigit()))
-            .map(|h| h.trim().to_ascii_lowercase())
-            .filter(|h| h.len() == 16)
-            .collect();
+        let list = hash_list("VICTORY_DENY_PIPELINES");
         if !list.is_empty() {
             tracing::info!(pipelines = list.len(), "shaders whose pipelines are not built (VICTORY_DENY_PIPELINES / _FILE)");
         }
         list
     });
-    if list.is_empty() {
-        return None;
-    }
     shaders.iter().find(|s| list.contains(&s.hash)).map(|s| s.hash.as_str())
+}
+
+/// The 16-hex shader hashes of `<name>` (a list) and `<name>_FILE` (any 16
+/// hex digits in the file, one a line say).
+fn hash_list(name: &str) -> std::collections::HashSet<String> {
+    let file = std::env::var_os(format!("{name}_FILE"))
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .unwrap_or_default();
+    std::env::var(name)
+        .unwrap_or_default()
+        .split(|c: char| !c.is_ascii_hexdigit())
+        .chain(file.split(|c: char| !c.is_ascii_hexdigit()))
+        .map(|h| h.trim().to_ascii_lowercase())
+        .filter(|h| h.len() == 16)
+        .collect()
+}
+
+/// `VICTORY_LATE_PIPELINES` / `_FILE`: pipelines of these shaders are made
+/// by the workers and never waited for; their draws and dispatches are
+/// dropped until made. For the `CS_RaytracingResolve` family: waited for,
+/// each held the title 0.3-2 s, and 217 of them during a load ended in a
+/// crash of the title (28-11); denied, their tiles stay black.
+fn late(shaders: &[Arc<Shader>]) -> bool {
+    static LIST: OnceLock<std::collections::HashSet<String>> = OnceLock::new();
+    let list = LIST.get_or_init(|| {
+        let list = hash_list("VICTORY_LATE_PIPELINES");
+        if !list.is_empty() {
+            tracing::info!(pipelines = list.len(), "shaders whose pipelines are made in the background, never waited for (VICTORY_LATE_PIPELINES / _FILE)");
+        }
+        list
+    });
+    shaders.iter().any(|s| list.contains(&s.hash))
 }
 
 /// The shaders of `p` (for logs).
@@ -196,6 +214,9 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     }
     if p.made.get().is_none() {
         start(p, REQUESTED);
+        if late(&p.shaders) {
+            return None;
+        }
         // A compute pipeline in the first 600 frames (the title's one-shot
         // world and lighting set-up passes) or with `compute_waits`: made
         // here, or waited for while a worker makes it, instead of dropping

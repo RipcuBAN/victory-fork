@@ -282,6 +282,11 @@ static THROUGH: Mutex<Option<HashMap<usize, Arc<Through>>>> = Mutex::new(None);
 /// it, or read it itself). Leaves `placed` in the copy destination state,
 /// as [`upload`] does. False if the copy cannot be made: the caller fills
 /// the texture from title memory, as before.
+fn alias_always() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ALIAS_ALWAYS").is_some_and(|v| v == "1"))
+}
+
 pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     const TARGET_OR_UNORDERED: u32 = 0x4 | 0x8;
     const COPY_DEST: u32 = 0x400;
@@ -365,6 +370,8 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                     width = of_from.Width,
                     height = of_from.Height,
                     parts,
+                    levels = of_from.MipLevels,
+                    layers = of_from.DepthOrArraySize,
                     written_as = of_from.Format.0,
                     read_as = of_to.Format.0,
                     "a view placed in the memory of a texture the host writes, in another format: read from that texture by a copy on the host"
@@ -397,7 +404,11 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         unsafe { list.list.ResourceBarrier(&[barrier]) };
         before
     });
-    if !new_source && before.is_none() {
+    // A source written in another list (the title's compute passes fill
+    // the fog and cloud volumes there) shows no change of state in this
+    // one: such a copy would keep an older frame's contents, so
+    // `VICTORY_ALIAS_ALWAYS=1` copies at every use.
+    if !new_source && before.is_none() && !alias_always() {
         return true;
     }
     card_writes(list, placed, to, None);

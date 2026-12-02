@@ -44,41 +44,57 @@ const SWIZZLED: u32 = 0x100;
 const ROW_MAJOR: u32 = 1;
 const ALLOW_RENDER_TARGET: u32 = 1;
 const ALLOW_DEPTH_STENCIL: u32 = 2;
+const TEXTURE_DISPLAY: u32 = 0x0800_0000;
 const TEXTURE_1D: u32 = 2;
+const TEXTURE_2D: u32 = 3;
 const TEXTURE_3D: u32 = 4;
 
-/// The mode the console's library picks for a description: linear for 1D,
-/// the XOR render and depth modes for targets, else 4 KiB standard
-/// (`.ttpf` textures without a mode of their own use it).
-///
-/// shortcut: the rule of the library's older optimal-mode function (any
-/// size, 2D, 3D and cubes alike); `XGSuggestSwizzleMode` itself is newer
-/// than every copy we could check. Revisit if streamed textures come out
-/// scrambled.
-fn suggested(desc: &ResourceDesc) -> Swizzle {
-    if desc.dimension == TEXTURE_1D {
-        Swizzle::LINEAR
-    } else if desc.flags & ALLOW_DEPTH_STENCIL != 0 {
-        Swizzle::SW_64KB_Z_X
-    } else if desc.flags & ALLOW_RENDER_TARGET != 0 {
-        Swizzle::SW_64KB_R_X
-    } else {
-        Swizzle::SW_4KB_S
+/// The mode the console's library picks for a description. Mandy's measured
+/// `runtime/shims/xg_xs_layout.h` (`select_mode`, from the retail `xg_xs.dll`)
+/// gives the order: an explicit console layout wins, then depth, then a
+/// display texture (64 KiB D), then render target, then 4 KiB standard for
+/// 2D/3D and linear only for 1D. GDK `xg_xs.h` also says the Layout field is
+/// ignored when it carries an `XG_TEXTURE_LAYOUT_SWIZZLE_MODE_*` extension.
+fn select_mode(desc: &ResourceDesc) -> Swizzle {
+    if desc.layout == ROW_MAJOR {
+        return Swizzle::LINEAR;
     }
+    if desc.layout & !0x1f == SWIZZLED {
+        return Swizzle(desc.layout & 0x1f);
+    }
+    if desc.flags & ALLOW_DEPTH_STENCIL != 0 {
+        return Swizzle::SW_64KB_Z_X;
+    }
+    if desc.flags & TEXTURE_DISPLAY != 0 {
+        return Swizzle::SW_64KB_D;
+    }
+    if desc.flags & ALLOW_RENDER_TARGET != 0 {
+        return Swizzle::SW_64KB_R_X;
+    }
+    if desc.dimension >= TEXTURE_2D {
+        return Swizzle::SW_4KB_S;
+    }
+    Swizzle::LINEAR
 }
 
 /// `(desc, flags, out layout)`; the title passes flags 0 and puts the
-/// result in the description's layout field.
+/// result in the description's layout field. GDK 261000 `xg_xs.h` defines
+/// `XG_SUGGEST_SWIZZLE_MODE_FLAGS`: 0 (default, performance), 1 (performance)
+/// and 2 (memory footprint). Unknown bits are refused.
 pub extern "system" fn XGSuggestSwizzleMode(
     desc: *const ResourceDesc,
-    _flags: u32,
+    flags: u32,
     out: *mut u32,
 ) -> HRESULT {
+    if flags & !0b11 != 0 {
+        tracing::warn!(flags, "xg_xs: unknown XGSuggestSwizzleMode flags");
+        return E_INVALIDARG;
+    }
     // SAFETY: the title passes a description and room for the layout
     // (either may be null).
     match unsafe { (desc.as_ref(), out.as_mut()) } {
         (Some(desc), Some(out)) => {
-            *out = SWIZZLED | suggested(desc).0;
+            *out = SWIZZLED | select_mode(desc).0;
             S_OK
         }
         _ => E_INVALIDARG,
@@ -142,9 +158,8 @@ fn texture(desc: &ResourceDesc) -> Option<Texture> {
         _ => return None,
     };
     let swizzle = match desc.layout {
-        0 => suggested(desc),
-        ROW_MAJOR => Swizzle::LINEAR,
-        l if l & !0xff == SWIZZLED => Swizzle(l & 0xff),
+        0 | ROW_MAJOR => select_mode(desc),
+        l if l & !0x1f == SWIZZLED => Swizzle(l & 0x1f),
         _ => return None,
     };
     let texture = Texture::new(&TextureDesc {
@@ -665,6 +680,19 @@ mod tests {
         d.flags = ALLOW_DEPTH_STENCIL;
         XGSuggestSwizzleMode(&d, 0, &mut out);
         assert_eq!(out, 0x118);
+        // Measured order from mandy: explicit layout, then display, then
+        // render target/depth.
+        d.flags = 0;
+        d.layout = 0x100 | 10;
+        XGSuggestSwizzleMode(&d, 0, &mut out);
+        assert_eq!(out, 0x10a);
+        d.layout = ROW_MAJOR;
+        XGSuggestSwizzleMode(&d, 0, &mut out);
+        assert_eq!(out, 0x100);
+        d.layout = 0;
+        d.flags = TEXTURE_DISPLAY;
+        XGSuggestSwizzleMode(&d, 0, &mut out);
+        assert_eq!(out, 0x10a);
     }
 
     /// The title's calls: layout, then a copy in and out of each mip.

@@ -304,7 +304,14 @@ pub fn slow_processors() -> usize {
 /// frame waits for that thread. A set of processors selected for a thread
 /// is a preference the scheduler keeps unless nothing of it is free.
 pub fn keep_on_fast_cores(what: &str) {
-    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadSelectedCpuSets};
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, SetThreadSelectedCpuSets, THREAD_PRIORITY_ABOVE_NORMAL,
+    };
+    static PRIORITY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *PRIORITY.get_or_init(|| std::env::var_os("VICTORY_HELPER_PRIORITY").is_none_or(|v| v != "0")) {
+        // SAFETY: our own helper thread pseudo-handle and standard Win32 priority class.
+        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if !*ON.get_or_init(|| std::env::var_os("VICTORY_FAST_CORES").is_none_or(|v| v != "0")) {
         return;

@@ -362,6 +362,12 @@ fn refuse(file: &str) {
 
 const ERROR_MOD_NOT_FOUND: u32 = 126;
 
+/// Forwards `VirtualFree` and drops any write-combined note for freed or
+/// decommitted title memory.
+pub extern "system" fn VirtualFree(address: *mut c_void, size: usize, free_type: u32) -> i32 {
+    host::virtual_free(address, size, free_type)
+}
+
 pub(crate) fn module() -> HleModule {
     HleModule {
         name: "kernel",
@@ -372,6 +378,7 @@ pub(crate) fn module() -> HleModule {
             "api-ms-win-core-processthreads-*",
             "api-ms-win-core-debug-*",
             "api-ms-win-core-errorhandling-*",
+            "api-ms-win-core-memory-*",
             "api-ms-win-crt-runtime-*",
         ],
         exports: vec![
@@ -394,6 +401,7 @@ pub(crate) fn module() -> HleModule {
             hle_export!(_invalid_parameter_noinfo_noreturn),
             hle_export!(TerminateProcess),
             hle_export!(SetUnhandledExceptionFilter),
+            hle_export!(VirtualFree),
         ],
     }
 }
@@ -519,6 +527,22 @@ mod host {
         victory_loader::note_title_output(line);
     }
 
+    pub(super) fn virtual_free(address: *mut c_void, size: usize, free_type: u32) -> i32 {
+        use windows_sys::Win32::System::Memory::{
+            MEM_DECOMMIT, MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, VirtualFree,
+        };
+        // SAFETY: forwarding the title's own arguments to host VirtualFree.
+        let ok = unsafe { VirtualFree(address, size, free_type) };
+        if ok != 0 && !address.is_null() && free_type & MEM_PRESERVE_PLACEHOLDER == 0 {
+            if free_type & MEM_RELEASE != 0 {
+                victory_gpu::title_memory_write_combined_freed(address as usize, 0);
+            } else if free_type & MEM_DECOMMIT != 0 {
+                victory_gpu::title_memory_write_combined_freed(address as usize, size);
+            }
+        }
+        ok
+    }
+
     /// Our caller's callers, as `module+rva`.
     pub(super) fn callers() -> String {
         let mut frames = [std::ptr::null_mut(); 12];
@@ -598,6 +622,10 @@ mod host {
     pub(super) fn report_unhandled(_: *const c_void) {}
 
     pub(super) fn note_title_output(_: &str) {}
+
+    pub(super) fn virtual_free(_: *mut c_void, _: usize, _: u32) -> i32 {
+        0
+    }
 
     pub(super) fn callers() -> String {
         String::new()

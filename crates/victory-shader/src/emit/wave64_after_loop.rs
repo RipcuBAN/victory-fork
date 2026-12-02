@@ -744,7 +744,8 @@ fn paired_fp32_takes_the_water_sums() {
             r
         };
         let one = Some(0x3FF0_0000);
-        assert!(matches!(translate(water_sums(false, one)), Ok(Some(32))));
+        let got = translate(water_sums(false, one));
+        assert!(matches!(got, Ok(Some(32))), "got {got:?}");
         // -1.0 and 0.0 count too
         assert!(matches!(
             translate(water_sums(false, Some(0xBFF0_0000))),

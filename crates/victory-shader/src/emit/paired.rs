@@ -212,6 +212,21 @@ impl<'a> Lower<'a> {
                     && let Some(sh) = self.section_lane_shape(inst, src0, src1)
                 {
                     use super::super::wave::Shape;
+                    // In an ordered FP32 replay every lane's sum is computed here, in the
+                    // console's order: a lane read of a finished FP32 reduction is this
+                    // lane's replayed value (the shape says every lane of the mask holds
+                    // the reduction, so it is the lane read too). A host wave operation
+                    // would round the terms in another order.
+                    if self.paired_fp32
+                        && super::paired_fp32::ordered_fp32(sh)
+                        && let Operand::Vector { reg, .. } = src0
+                        && let Some(xv) = inst.read(Reg::V(*reg))
+                    {
+                        let r = self.i32_of(xv)?;
+                        self.write_i(inst, r, None)?;
+                        self.mirror(inst);
+                        return Ok(());
+                    }
                     let [r, _] = match sh {
                         Shape::Active(..) | Shape::Prefix(..) => self.paired_shape(sh)?,
                         Shape::K(_) | Shape::Value(_) | Shape::Masked(..) => {
@@ -550,6 +565,9 @@ impl<'a> Lower<'a> {
             return Ok([r, r]);
         }
         if matches!(op, Op::AddF | Op::MinF | Op::MaxF) {
+            if std::env::var_os("VICTORY_PAIRED_FP32_DEBUG").is_some() {
+                eprintln!("paired_shape FP32 refusal op={op:?} src={src:?} mask={mask:?} fp32={} out={:?}", self.paired_fp32, self.section_out);
+            }
             return Err("a floating-point reduction without an exact paired tree");
         }
         let r = match prefix {

@@ -1191,7 +1191,7 @@ fn signature(part: &[u8]) -> Result<Vec<container::SigElement>, ShaderError> {
             (13, _) => 5,
             (_, 1 | 4) => 5,
             (_, 2 | 5) => 4,
-            (_, 3 | 6) => 9,
+            (_, 3 | 6 | 7 | 8) => 9,
             (_, c) => {
                 return Err(ShaderError::Unsupported {
                     offset: 0,
@@ -1203,8 +1203,18 @@ fn signature(part: &[u8]) -> Result<Vec<container::SigElement>, ShaderError> {
             }
         };
         let register = u32_at(part, at + 20)?;
+        let norm_prefix = match raw {
+            7 => "__UNORM16_",
+            8 => "__SNORM16_",
+            _ => "",
+        };
+        let base_name = String::from_utf8_lossy(name);
         out.push(container::SigElement {
-            name: String::from_utf8_lossy(name).into_owned(),
+            name: if norm_prefix.is_empty() {
+                base_name.into_owned()
+            } else {
+                format!("{norm_prefix}{base_name}")
+            },
             index: u32_at(part, at + 8)?,
             kind,
             comp,
@@ -1213,7 +1223,7 @@ fn signature(part: &[u8]) -> Result<Vec<container::SigElement>, ShaderError> {
             col: mask.trailing_zeros().min(3) as u8,
             cols: mask.count_ones().max(1) as u8,
             usage: 0,
-            half: (4..=6).contains(&raw),
+            half: (4..=8).contains(&raw),
         });
     }
     Ok(out)

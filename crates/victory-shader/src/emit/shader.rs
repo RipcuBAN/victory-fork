@@ -746,6 +746,9 @@ impl Shader {
             if self.pixel {
                 align_row_interp(&mut self.inputs, true);
             } else {
+                if self.geometry.is_some() {
+                    align_row_interp(&mut self.inputs, false);
+                }
                 align_row_interp(&mut self.outputs, false);
             }
         }
@@ -965,7 +968,7 @@ impl Shader {
 /// (`kind == 13`) require `constant` (`1`), so any other element packed into
 /// that row was declared `nointerpolation` as well; in a pixel shader, an
 /// unread input inherits the mode of a read input in the same row.
-fn align_row_interp(elements: &mut [SigElement], pixel_inputs: bool) {
+pub(super) fn align_row_interp(elements: &mut [SigElement], pixel_inputs: bool) {
     let mut row_interp: std::collections::HashMap<u32, (u8, u8)> =
         std::collections::HashMap::new();
     for e in elements.iter() {

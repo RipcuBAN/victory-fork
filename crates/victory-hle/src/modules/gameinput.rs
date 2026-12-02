@@ -1399,6 +1399,9 @@ mod host {
         }
 
         fn keys(&mut self) -> Vec<KeyState> {
+            if victory_gpu::SETTINGS_MENU_OPEN.load(Ordering::Relaxed) {
+                return Vec::new();
+            }
             let mut down = scripted();
             if focused() {
                 // Left/right modifier keys only, as devices report them; no
@@ -1432,6 +1435,10 @@ mod host {
         }
 
         fn mouse_pad(&mut self, active: bool) -> PadState {
+            if victory_gpu::SETTINGS_MENU_OPEN.load(Ordering::Relaxed) {
+                self.disarm_mouse(foreground_window(), "F1 menu open");
+                return PadState::default();
+            }
             if !gta_kbm() || !active {
                 self.disarm_mouse(foreground_window(), "stand-in inactive");
                 return PadState::default();

@@ -6,6 +6,7 @@
 //! (`VICTORY_PLANES=0` turns it off); it acts only when a second plane is
 //! presented.
 
+use std::sync::atomic::{AtomicU32, Ordering};
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::*;
@@ -14,11 +15,36 @@ use windows::core::{PCSTR, s};
 
 use crate::host::Host;
 
+static SHADOW_LIFT_BITS: AtomicU32 = AtomicU32::new(u32::MAX);
+
+/// Display-space lift of dark scene pixels, before the interface is blended.
+/// Zero preserves the title's output; the largest accepted lift is 0.3.
+pub(crate) fn shadow_lift() -> f32 {
+    let bits = SHADOW_LIFT_BITS.load(Ordering::Relaxed);
+    if bits != u32::MAX {
+        return f32::from_bits(bits);
+    }
+    let v = std::env::var("VICTORY_SHADOW_LIFT")
+        .ok()
+        .and_then(|s| s.parse::<f32>().ok())
+        .filter(|v| v.is_finite())
+        .unwrap_or(0.0)
+        .clamp(0.0, 0.3);
+    SHADOW_LIFT_BITS.store(v.to_bits(), Ordering::Relaxed);
+    v
+}
+
+pub(crate) fn set_shadow_lift(v: f32) {
+    let clamped = if v.is_finite() { v.clamp(0.0, 0.3) } else { 0.0 };
+    SHADOW_LIFT_BITS.store(clamped.to_bits(), Ordering::Relaxed);
+}
+
 const SOURCE: &str = r#"
-#define RS "DescriptorTable(SRV(t0, numDescriptors=2), visibility=SHADER_VISIBILITY_PIXEL), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_LINEAR, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP)"
+#define RS "DescriptorTable(SRV(t0, numDescriptors=2), visibility=SHADER_VISIBILITY_PIXEL), RootConstants(num32BitConstants=1, b0, visibility=SHADER_VISIBILITY_PIXEL), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_LINEAR, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP)"
 Texture2D<float4> scene : register(t0);
 Texture2D<float4> over : register(t1);
 SamplerState smooth_ : register(s0);
+cbuffer Settings : register(b0) { float shadow_lift; };
 struct V { float4 at : SV_Position; float2 uv : TEXCOORD0; };
 [RootSignature(RS)]
 V vs(uint id : SV_VertexID) {
@@ -27,19 +53,39 @@ V vs(uint id : SV_VertexID) {
     v.at = float4(v.uv * float2(2, -2) + float2(-1, 1), 0, 1);
     return v;
 }
+// Bit-level NaN/Inf-safe saturate: plain saturate(NaN) evaluates to 0.0 (black specks).
+float clean1(float x) {
+    return (asuint(x) & 0x7FFFFFFFu) > 0x7F800000u ? 1.0 : saturate(x);
+}
+float3 clean(float3 x) {
+    return float3(clean1(x.r), clean1(x.g), clean1(x.b));
+}
 [RootSignature(RS)]
 float4 ps(V v) : SV_Target {
     float4 s = scene.SampleLevel(smooth_, v.uv, 0);
+    float dark = saturate(1.0 - 2.0 * max(s.r, max(s.g, s.b)));
+    s.rgb += shadow_lift * dark * dark;
     float4 o = over.SampleLevel(smooth_, v.uv, 0);
-    return float4(saturate(o.rgb + s.rgb * (1 - saturate(o.a))), 1);
+    return float4(clean(o.rgb + s.rgb * (1 - clean1(o.a))), 1);
 }
 "#;
+
+static PLANES_ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
 
 /// Whether a second presented plane is composed over the first
 /// (`VICTORY_PLANES`; on by default, `0` turns it off).
 pub(crate) fn on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_PLANES").is_none_or(|v| v != "0"))
+    let v = PLANES_ON.load(Ordering::Relaxed);
+    if v <= 1 {
+        return v == 1;
+    }
+    let init = std::env::var_os("VICTORY_PLANES").is_none_or(|v| v != "0");
+    PLANES_ON.store(u8::from(init), Ordering::Relaxed);
+    init
+}
+
+pub(crate) fn set_on(enabled: bool) {
+    PLANES_ON.store(u8::from(enabled), Ordering::Relaxed);
 }
 
 pub(crate) struct Composer {
@@ -47,6 +93,7 @@ pub(crate) struct Composer {
     pso: ID3D12PipelineState,
     views: Vec<ID3D12DescriptorHeap>,
     step: u32,
+    format: DXGI_FORMAT,
 }
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Composer {}
@@ -118,6 +165,7 @@ impl Composer {
                 root,
                 pso,
                 views: Vec::new(),
+                format,
                 step: device
                     .GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV),
             })
@@ -175,12 +223,22 @@ impl Composer {
                 host.device
                     .CreateShaderResourceView(Some(plane.0), Some(&desc), at);
             }
-            let rtv = host.rtv(Some(back), None);
+            // Typed view: FidelityFX's frame interpolation swap chain hands out
+            // typeless back buffers, where a default view writes nothing.
+            let rtv = host.rtv(
+                Some(back),
+                Some(&D3D12_RENDER_TARGET_VIEW_DESC {
+                    Format: self.format,
+                    ViewDimension: D3D12_RTV_DIMENSION_TEXTURE2D,
+                    ..Default::default()
+                }),
+            );
             list.OMSetRenderTargets(1, Some(&rtv), false, None);
             list.SetDescriptorHeaps(&[Some(views.clone())]);
             list.SetGraphicsRootSignature(&self.root);
             list.SetPipelineState(&self.pso);
             list.SetGraphicsRootDescriptorTable(0, gpu);
+            list.SetGraphicsRoot32BitConstant(1, shadow_lift().to_bits(), 0);
             list.IASetPrimitiveTopology(
                 windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
             );

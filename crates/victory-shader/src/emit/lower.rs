@@ -133,6 +133,14 @@ pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
 const TWO_PI: f32 = std::f32::consts::TAU;
 /// `s_sendmsg` id of a mesh or NGG stage's output allocation request.
 const GS_ALLOC_REQ: u16 = 9;
+const HDR_MAX: f32 = 65024.0;
+
+/// Whether pixel float colour outputs are held to the console's HDR range
+/// `[-65024, 65024]` (`VICTORY_HDR_CLAMP=0`: off).
+fn hdr_clamp() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HDR_CLAMP").is_none_or(|v| v != "0"))
+}
 
 /// The f16 bits of inline float constant `c` (240..=248: 0.5, -0.5, 1.0,
 /// -1.0, 2.0, -2.0, 4.0, -4.0, 1/(2 pi)).
@@ -2808,6 +2816,40 @@ impl<'a> Lower<'a> {
                         .op(entry, "coverage.i32", Attr::ReadNone, self.s.t.i32, 91, &[]),
                 );
             }
+            Input::Ancillary => {
+                let entry = self.s.entry;
+                let sample = match self.s.inputs.iter().position(|e| e.kind == 12) {
+                    Some(id) => match self.load_any_input(id, 0) {
+                        Val::I32(s) => {
+                            let mask = self.s.m.i32(0xf);
+                            let sh = self.s.m.i32(8);
+                            let low = self.s.m.bin(entry, Bin::And, s, mask);
+                            Some(self.s.m.bin(entry, Bin::Shl, low, sh))
+                        }
+                        _ => None,
+                    },
+                    None => None,
+                };
+                let layer = match self.s.inputs.iter().position(|e| e.kind == 4) {
+                    Some(id) => match self.load_any_input(id, 0) {
+                        Val::I32(rt) => {
+                            let mask = self.s.m.i32(0x7ff);
+                            let sh = self.s.m.i32(16);
+                            let low = self.s.m.bin(entry, Bin::And, rt, mask);
+                            Some(self.s.m.bin(entry, Bin::Shl, low, sh))
+                        }
+                        _ => None,
+                    },
+                    None => None,
+                };
+                let v = match (sample, layer) {
+                    (Some(a), Some(b)) => self.s.m.bin(entry, Bin::Or, a, b),
+                    (Some(a), None) | (None, Some(a)) => a,
+                    (None, None) => self.s.m.i32(0),
+                };
+                return Val::I32(v);
+            }
+            Input::LineStipple => return Val::I32(self.s.m.i32(0)),
             Input::ThreadIdInGroup(c) => return self.thread_id(c),
             Input::GroupId(c) => return self.compute_id("groupId.i32", 94, c),
             Input::GroupInfo => return Val::Missing("the thread-group info SGPR"),
@@ -2827,7 +2869,59 @@ impl<'a> Lower<'a> {
                 let k24 = self.s.m.i32(24);
                 return Val::I32(self.s.m.bin(self.s.entry, Bin::Shl, w, k24));
             }
-            _ => return Val::Missing("a pixel system input"),
+            Input::FixedPosition => {
+                // GFX10 `POS_FIXED_PT`: U12.4 fixed-point pixel coordinates
+                // packed as `(X & 0xffff) | ((Y & 0xffff) << 16)`.
+                let pos_id = match self.s.inputs.iter().position(|e| e.kind == 3) {
+                    Some(id) => id,
+                    None => {
+                        let row = self
+                            .s
+                            .inputs
+                            .iter()
+                            .filter_map(|e| e.row)
+                            .map(|r| r + 1)
+                            .max()
+                            .unwrap_or(0);
+                        self.s.inputs.push(SigElement {
+                            name: "SV_Position".into(),
+                            index: 0,
+                            kind: 3,
+                            comp: 9,
+                            interp: 4,
+                            row: Some(row),
+                            col: 0,
+                            cols: 4,
+                            usage: 0,
+                            half: false,
+                        });
+                        self.s.inputs.len() - 1
+                    }
+                };
+                if self.s.inputs[pos_id].cols < 2 {
+                    return Val::Missing("a pixel system input the signature lacks");
+                }
+                let Val::I32(px_bits) = self.load_any_input(pos_id, 0) else {
+                    return Val::Missing("a pixel system input");
+                };
+                let Val::I32(py_bits) = self.load_any_input(pos_id, 1) else {
+                    return Val::Missing("a pixel system input");
+                };
+                let entry = self.s.entry;
+                let px = self.s.m.cast(entry, Cast::Bitcast, px_bits, self.s.t.f32);
+                let py = self.s.m.cast(entry, Cast::Bitcast, py_bits, self.s.t.f32);
+                let sixteen = self.s.m.f32(16.0f32.to_bits());
+                let sx = self.s.m.bin(entry, Bin::Mul, px, sixteen);
+                let sy = self.s.m.bin(entry, Bin::Mul, py, sixteen);
+                let ux = self.s.m.cast(entry, Cast::FpToUi, sx, self.s.t.i32);
+                let uy = self.s.m.cast(entry, Cast::FpToUi, sy, self.s.t.i32);
+                let mask = self.s.m.i32(0xffff);
+                let sh16 = self.s.m.i32(16);
+                let lx = self.s.m.bin(entry, Bin::And, ux, mask);
+                let ly = self.s.m.bin(entry, Bin::And, uy, mask);
+                let hy = self.s.m.bin(entry, Bin::Shl, ly, sh16);
+                return Val::I32(self.s.m.bin(entry, Bin::Or, lx, hy));
+            }
         };
         let free = self
             .s
@@ -4411,6 +4505,20 @@ impl<'a> Lower<'a> {
         let is0 = self.s.m.cmp(c, pred::EQ, w, zero);
         let keep = self.s.m.bin(c, Bin::Or, full, is0);
         self.s.m.select(c, keep, r, t)
+    }
+
+    /// Holds a pixel float colour output to `[-65024, 65024]` (`VICTORY_HDR_CLAMP`).
+    fn clamp_hdr(&mut self, f: V) -> V {
+        if !hdr_clamp() {
+            return f;
+        }
+        let c = self.cur;
+        let min = self.s.m.f32((-HDR_MAX).to_bits());
+        let max = self.s.m.f32(HDR_MAX.to_bits());
+        let lo = self.binary(35, f, min);
+        let hi = self.binary(36, lo, max);
+        let nan = self.is_nan_f32(f);
+        self.s.m.select(c, nan, max, hi)
     }
 
     /// Whether an f32 value is NaN, tested in integer arithmetic so host
@@ -9195,8 +9303,8 @@ impl<'a> Lower<'a> {
                     // A mask the code holds as a number (a constant bit
                     // pattern: every other lane, every other pair...):
                     // this lane's bit of it. Exact where host lanes are
-                    // the console's.
-                    None if self.mask_data == MaskData::Console => {
+                    // the console's, or in a 32-lane Host wave using host lane index.
+                    None if self.mask_data != MaskData::None => {
                         // Each host wave taken as a wave of its own has no
                         // console lane numbers to pick the bits by.
                         if self.local {
@@ -9215,7 +9323,13 @@ impl<'a> Lower<'a> {
                             Some(h) => Some(self.i32_of(h).map_err(|_| UNTRACKED)?),
                             None => None,
                         };
-                        self.cross_lane(false)?;
+                        if self.mask_data == MaskData::Host {
+                            if hi.is_some() {
+                                self.cross_lane(false)?;
+                            }
+                        } else {
+                            self.cross_lane(false)?;
+                        }
                         self.lane_bit(c, lo, hi)
                     }
                     None => return Err(UNTRACKED),
@@ -11284,16 +11398,40 @@ impl<'a> Lower<'a> {
     }
 
     /// Whether the program reads attribute row `row` per vertex (an
-    /// interpolation with computed barycentrics, or P10 or P20): then its
-    /// element is declared constant and read with `attributeAtVertex`.
+    /// interpolation with computed barycentrics, P10 or P20, or more than one
+    /// interpolation mode on the same row): then its element is declared
+    /// constant and read with `attributeAtVertex`.
     fn per_vertex(&self, row: u8) -> bool {
-        self.x.io.interps.iter().any(|(_, i)| match *i {
-            Interp::Weighted { attribute } => attribute.row == row,
-            Interp::Vertex { attribute, vertex } => {
-                attribute.row == row && vertex != 2 && self.interpolated(row)
+        let mut seen_mode: Option<u8> = None;
+        let mut two_modes = false;
+        for (_, i) in &self.x.io.interps {
+            let mode = match *i {
+                Interp::Weighted { attribute } if attribute.row == row => return true,
+                Interp::Vertex { attribute, vertex } if attribute.row == row => {
+                    if vertex != 2 && self.interpolated(row) {
+                        return true;
+                    }
+                    if vertex == 2 { Some(1) } else { None }
+                }
+                Interp::Interpolated {
+                    attribute,
+                    barycentric,
+                    ..
+                } if attribute.row == row => interp_mode(barycentric),
+                _ => None,
+            };
+            if let Some(m) = mode {
+                match seen_mode {
+                    None => seen_mode = Some(m),
+                    Some(prev) if prev != m => {
+                        two_modes = true;
+                        break;
+                    }
+                    _ => {}
+                }
             }
-            Interp::Interpolated { .. } => false,
-        })
+        }
+        two_modes
     }
 
     /// Whether the program interpolates attribute row `row` (so the
@@ -13152,6 +13290,17 @@ impl<'a> Lower<'a> {
         for (id, col, value, half) in stores {
             let mut x = self.i32_of(value)?;
             let comp = elements(self, primitive)[id].comp;
+            let norm16 = if elements(self, primitive)[id].name.starts_with("__UNORM16_") {
+                1u8
+            } else if elements(self, primitive)[id].name.starts_with("__SNORM16_") {
+                2u8
+            } else {
+                0u8
+            };
+            if norm16 != 0 {
+                let el = &mut elements(self, primitive)[id];
+                el.name = "SV_Target".to_owned();
+            }
             if let Some(high) = half
                 && packed
                 && matches!(comp, 4 | 5)
@@ -13173,6 +13322,34 @@ impl<'a> Lower<'a> {
                         self.s.m.bin(c, Bin::AShr, up, k16)
                     }
                 };
+            } else if let Some(high) = half && packed && norm16 == 1 {
+                let c = self.cur;
+                let k16 = self.s.m.i32(16);
+                let u = if high {
+                    self.s.m.bin(c, Bin::LShr, x, k16)
+                } else {
+                    let mask = self.s.m.i32(0xffff);
+                    self.s.m.bin(c, Bin::And, x, mask)
+                };
+                let f = self.s.m.cast(c, Cast::UiToFp, u, self.s.t.f32);
+                let scale = self.s.m.f32((1.0f32 / 65535.0).to_bits());
+                let f = self.s.m.bin(c, Bin::Mul, f, scale);
+                x = self.as_int(f);
+            } else if let Some(high) = half && packed && norm16 == 2 {
+                let c = self.cur;
+                let k16 = self.s.m.i32(16);
+                let s16 = if high {
+                    self.s.m.bin(c, Bin::AShr, x, k16)
+                } else {
+                    let up = self.s.m.bin(c, Bin::Shl, x, k16);
+                    self.s.m.bin(c, Bin::AShr, up, k16)
+                };
+                let f = self.s.m.cast(c, Cast::SiToFp, s16, self.s.t.f32);
+                let scale = self.s.m.f32((1.0f32 / 32767.0).to_bits());
+                let neg_one = self.s.m.f32((-1.0f32).to_bits());
+                let scaled = self.s.m.bin(c, Bin::Mul, f, scale);
+                let clamped = self.binary(35, scaled, neg_one);
+                x = self.as_int(clamped);
             } else if let Some(high) = half {
                 // An f16 half, declared a 32-bit float on the host.
                 let c = self.cur;
@@ -13186,16 +13363,21 @@ impl<'a> Lower<'a> {
                     .op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x]);
                 x = self.as_int(f);
             }
+            let is_ps = !mesh && matches!(self.x.native.stage, HwStage::Ps);
             let el = &mut elements(self, primitive)[id];
             el.usage |= 1 << col;
+            let colour = is_ps && el.kind == 16;
             let (suffix, x) = match el.comp {
-                9 if half.is_some() => (".f32", self.as_float(x)),
+                9 if half.is_some() => {
+                    let f = self.as_float(x);
+                    (".f32", if colour { self.clamp_hdr(f) } else { f })
+                }
                 9 => {
                     let f = match self.floats.get(&value) {
                         Some(&f) => f,
                         None => self.as_float(x),
                     };
-                    (".f32", f)
+                    (".f32", if colour { self.clamp_hdr(f) } else { f })
                 }
                 _ => (".i32", x),
             };
@@ -13219,6 +13401,11 @@ impl<'a> Lower<'a> {
             );
         }
         self.end_guarded(at, &[]);
+        for el in &mut self.s.outputs {
+            if el.kind == 16 && el.name.starts_with("__") {
+                el.name = "SV_Target".to_owned();
+            }
+        }
         Ok(())
     }
 
@@ -13278,6 +13465,11 @@ impl<'a> Lower<'a> {
         self.s
             .op(c, "emitIndices", Attr::NoUnwind, void, 169, &args);
         self.end_guarded(at, &[]);
+        for el in &mut self.s.outputs {
+            if el.kind == 16 && el.name.starts_with("__") {
+                el.name = "SV_Target".to_owned();
+            }
+        }
         Ok(())
     }
 

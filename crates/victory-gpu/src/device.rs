@@ -536,6 +536,9 @@ static FUNCTIONS: Table<160> = {
     f[22] = descriptor::create_sampler as *const (); // 0xb0
     f[23] = descriptor::copy as *const (); // 0xb8
     f[24] = descriptor::copy_simple as *const (); // 0xc0
+    // GDK 261000 `d3d12_xs.h`, `D3D12Device_Function_Table`: 25 is
+    // `GetResourceAllocationInfo`, 26 is `GetCustomHeapProperties` (both
+    // return structs by value via the hidden pointer in rcx).
     f[25] = resource::allocation_info as *const (); // 0xc8
     f[26] = resource::custom_heap_properties as *const (); // 0xd0
     f[27] = resource::create_committed as *const (); // 0xd8

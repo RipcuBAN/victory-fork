@@ -188,6 +188,15 @@ extern "system" fn window_proc(
     // when unlocked (`~` / `F2` / `Esc` / `P`).
     if message == wm::WM_SETCURSOR && (lparam as u32 & 0xFFFF) == wm::HTCLIENT {
         static CURSOR_HIDDEN: AtomicBool = AtomicBool::new(false);
+        if victory_gpu::SETTINGS_MENU_OPEN.load(Ordering::Relaxed) {
+            CURSOR_HIDDEN.store(false, Ordering::Relaxed);
+            // SAFETY: shows the standard arrow cursor while the F1 menu is open.
+            unsafe {
+                let arrow = wm::LoadCursorW(std::ptr::null_mut(), wm::IDC_ARROW);
+                wm::SetCursor(arrow);
+            }
+            return 1;
+        }
         if super::gameinput::cursor_locked() {
             CURSOR_HIDDEN.store(true, Ordering::Relaxed);
             // SAFETY: hides the cursor only inside our client area on the UI thread.

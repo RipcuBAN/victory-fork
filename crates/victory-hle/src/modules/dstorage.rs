@@ -218,9 +218,17 @@ extern "system" fn create_queue(
     )
 }
 
-/// The title asks for 32 MiB and stops if this fails.
+/// The title asks for 32 MiB and stops if this fails. GDK 261000
+/// `DSTORAGE_STAGING_BUFFER_SIZE` allows only 0, 16, 20, 24, 28 and 32 MiB;
+/// anything else is rejected instead of silently becoming a staging budget.
 extern "system" fn set_staging_buffer_size(_: Factory, size: u32) -> HRESULT {
+    const MIB: u32 = 1024 * 1024;
+    const VALID: [u32; 6] = [0, 16 * MIB, 20 * MIB, 24 * MIB, 28 * MIB, 32 * MIB];
     tracing::info!(size, "dstorage: staging buffer size");
+    if !VALID.contains(&size) {
+        tracing::warn!(size, "dstorage: staging buffer size is not a GDK DSTORAGE_STAGING_BUFFER_SIZE");
+        return E_INVALIDARG;
+    }
     if let Some(scheduler) = scheduler() {
         scheduler.lock().staging = u64::from(size);
     }
@@ -237,18 +245,24 @@ fn text(name: *const c_char) -> String {
         .into_owned()
 }
 
+// GDK 261000 `dstorage_xs.h` fixes the measured console order, and Mandy's
+// ABI notes agree: slot 3 CreateQueue, 4 OpenFile, 5 CreateStatusArray,
+// 6 SetCpuAffinity, 7 SetDebugFlags, 8 SetStagingBufferSize (the title's
+// 32 MiB call), 9 GetStats (X1), 10 CreateQueue1 (X2). The title asks for
+// the X2 IID `{62959D11-D45F-4884-A0A3-F7862EA243AE}` and queues through
+// slot 10, so its descriptor is `DSTORAGE_QUEUE_DESC1`-shaped.
 static FACTORY_VTABLE: Methods<16> = Methods([
     missing::<0> as *const (),
     add_ref as *const (),
     add_ref as *const (),
-    missing::<3> as *const (),            // 0x18 (2020: queue creation)
-    open_file as *const (),               // 0x20
-    create_status_array as *const (),     // 0x28
-    missing::<6> as *const (),            // 0x30 (2020: CPU affinity)
-    missing::<7> as *const (),            // 0x38 (2020: debug flags)
-    set_staging_buffer_size as *const (), // 0x40
-    missing::<9> as *const (),
-    create_queue as *const (), // 0x50
+    missing::<3> as *const (),            // 0x18 CreateQueue
+    open_file as *const (),               // 0x20 OpenFile
+    create_status_array as *const (),     // 0x28 CreateStatusArray
+    missing::<6> as *const (),            // 0x30 SetCpuAffinity
+    missing::<7> as *const (),            // 0x38 SetDebugFlags
+    set_staging_buffer_size as *const (), // 0x40 SetStagingBufferSize
+    missing::<9> as *const (),            // 0x48 GetStats
+    create_queue as *const (),            // 0x50 CreateQueue1
     missing::<11> as *const (),
     missing::<12> as *const (),
     missing::<13> as *const (),
@@ -854,15 +868,26 @@ struct Request {
     name: *const c_char,
 }
 
-// Request options.
-/// Inflate zlib (RFC 1950) data.
+// Request options, exactly as the installed GDK 261000 header
+// `xbox/include/gen9/dstorage_xs.h` lays out `DSTORAGE_REQUEST_OPTIONS`:
+// ZlibDecompress bit 0, BcpackMode bits 1-4, SwizzleMode bits 5-20,
+// DestinationIsPhysicalPages bit 21, SourceType bit 22,
+// SourceIsPhysicalPages bit 23. Mandy's measured ABI and the title's
+// observed options (`0x20000e`) agree with these positions.
+/// Inflate zlib (RFC 1950) data (`DSTORAGE_REQUEST_OPTIONS::ZlibDecompress`).
 const ZLIB: u64 = 1;
 /// Bits 1-4: decode BCPack data of this BC format number (0: none).
 const BCPACK: u64 = 0xf << 1;
+/// Bits 5-20: the console swizzle transform (`DSTORAGE_SWIZZLE_MODE`).
+const SWIZZLE: u64 = 0xffff << 5;
+/// Bit 21: destination is an array of 64 KiB XMem physical pages.
 const PAGE_DESTINATION: u64 = 1 << 21;
+/// Bit 22: source is memory, not a file.
 const MEMORY_SOURCE: u64 = 1 << 22;
-// Bits 5-20 select a further transform, bit 23 a source in physical pages;
-// The title's packages need neither, so requests with them fail.
+/// Bit 23: source is an array of 64 KiB XMem physical pages.
+const PAGE_SOURCE: u64 = 1 << 23;
+// The title's packages use neither SwizzleMode nor SourceIsPhysicalPages,
+// so requests with them are refused (now naming the offending bits).
 
 const PAGE: usize = 64 * 1024;
 
@@ -1004,8 +1029,16 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
         );
         hr
     };
-    if options & !(ZLIB | BCPACK | PAGE_DESTINATION | MEMORY_SOURCE) != 0 {
-        return Err(fail(E_NOTIMPL, "unsupported options"));
+    let unsupported = options & !(ZLIB | BCPACK | PAGE_DESTINATION | MEMORY_SOURCE);
+    if unsupported != 0 {
+        return Err(fail(
+            E_NOTIMPL,
+            &format!(
+                "unsupported option bits {unsupported:#x}: swizzle {:#x}, source pages {}",
+                unsupported & SWIZZLE,
+                unsupported & PAGE_SOURCE != 0
+            ),
+        ));
     }
     if request.source.is_null() || request.destination.is_null() {
         return Err(fail(E_INVALIDARG, "no source or destination"));

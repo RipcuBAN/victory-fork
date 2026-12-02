@@ -49,7 +49,7 @@ fn only_fp32_mode_fields_stop_the_ordered_reduction() {
     assert!(!mode_change_touches_fp32("s_mov_b32", &sop(0)));
 }
 
-fn ordered_fp32(shape: Shape) -> bool {
+pub(super) fn ordered_fp32(shape: Shape) -> bool {
     matches!(shape, Shape::Active(Op::AddF | Op::MinF | Op::MaxF, ..))
 }
 
@@ -240,6 +240,12 @@ impl Lower<'_> {
     ) -> Result<bool, Stop> {
         let section = &self.sections[&b][&start];
         let code = &self.x.p.blocks[b].insts;
+        if std::env::var_os("VICTORY_PAIRED_FP32_DEBUG").is_some() {
+            eprintln!(
+                "replay b={b} start={start} end={end} shapes={:?} out={:?}",
+                section.shapes, self.section_out
+            );
+        }
         let live = || {
             code[start + 1..end]
                 .iter()
@@ -247,6 +253,11 @@ impl Lower<'_> {
                 .filter(|(_, v)| self.section_out.contains(v))
         };
         if !live().any(|(_, v)| section.shapes.get(v).is_some_and(|s| ordered_fp32(*s))) {
+            if std::env::var_os("VICTORY_PAIRED_FP32_DEBUG").is_some()
+                && section.shapes.values().any(|s| ordered_fp32(*s))
+            {
+                eprintln!("fp32 replay skipped b={b} start={start} end={end} shapes={:?} out={:?}", section.shapes, self.section_out);
+            }
             return Ok(false);
         }
         let refused = |why| unsupported(code[start].machine.offset, why);

@@ -1031,7 +1031,9 @@ pub(crate) fn before_present(
             once!(warn, code, "FSR 3 frame generation: the prepare dispatch failed");
         }
     }
-    let on = prepared;
+    // `VICTORY_FRAMEGEN_PASSIVE=1`: everything is fed but no frame is
+    // generated (tells our inputs from FidelityFX's generation apart).
+    let on = prepared && !passive();
     let mut configure = ConfigureFrameGeneration {
         header: Header::new(CONFIGURE_FRAMEGENERATION),
         swap_chain: swap_chain.as_raw(),
@@ -1244,6 +1246,22 @@ fn surface_format(format: DXGI_FORMAT) -> u32 {
         DXGI_FORMAT_R8_SNORM => 39,
         _ => 0,
     }
+}
+
+static PASSIVE_OVERRIDE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+
+pub(crate) fn passive() -> bool {
+    let v = PASSIVE_OVERRIDE.load(Relaxed);
+    if v <= 1 {
+        return v == 1;
+    }
+    let init = std::env::var("VICTORY_FRAMEGEN_PASSIVE").is_ok_and(|v| v.trim() == "1");
+    PASSIVE_OVERRIDE.store(u8::from(init), Relaxed);
+    init
+}
+
+pub(crate) fn set_passive(off: bool) {
+    PASSIVE_OVERRIDE.store(u8::from(off), Relaxed);
 }
 
 /// Logs FSR 3 frame generation telemetry on every tenth frame-rate log line.

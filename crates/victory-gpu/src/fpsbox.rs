@@ -43,25 +43,86 @@ static TENTHS: AtomicU32 = AtomicU32::new(u32::MAX);
 
 /// What is drawn: nothing, the frame rate alone, or the whole box.
 #[derive(Clone, Copy, PartialEq)]
-enum Mode {
+pub(crate) enum Mode {
     Off,
     Rate,
     All,
 }
 
-fn mode() -> Mode {
-    static MODE: std::sync::OnceLock<Mode> = std::sync::OnceLock::new();
-    *MODE.get_or_init(|| match std::env::var("VICTORY_FPS_COUNTER").as_deref() {
-        Ok("0") => Mode::Off,
-        Ok("fps") => Mode::Rate,
+static MODE_ATOMIC: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(3);
+
+pub(crate) fn mode() -> Mode {
+    let v = MODE_ATOMIC.load(Ordering::Relaxed);
+    let code = if v <= 2 {
+        v
+    } else {
+        let init = match std::env::var("VICTORY_FPS_COUNTER").as_deref() {
+            Ok("0") => 0,
+            Ok("fps") => 1,
+            _ => 2,
+        };
+        MODE_ATOMIC.store(init, Ordering::Relaxed);
+        init
+    };
+    match code {
+        0 => Mode::Off,
+        1 => Mode::Rate,
         _ => Mode::All,
-    })
+    }
+}
+
+pub(crate) fn set_mode_str(val: &str) {
+    let code = match val {
+        "0" => 0,
+        "fps" => 1,
+        _ => 2,
+    };
+    MODE_ATOMIC.store(code, Ordering::Relaxed);
+}
+
+pub(crate) fn cycle_mode() -> &'static str {
+    let next = match mode() {
+        Mode::All => "fps",
+        Mode::Rate => "0",
+        Mode::Off => "1",
+    };
+    set_mode_str(next);
+    next
+}
+
+pub(crate) fn tenths() -> u32 {
+    TENTHS.load(Ordering::Relaxed)
 }
 
 /// The frame rate just measured.
 pub(crate) fn set(fps: f64) {
     if fps.is_finite() && fps >= 0.0 {
         TENTHS.store((fps * 10.0).round().min(99_999.0) as u32, Ordering::Relaxed);
+    }
+}
+
+pub(crate) fn glyph_rows(c: char) -> [u8; 7] {
+    glyph(c)
+}
+
+pub(crate) fn pixel_bytes_for(format: DXGI_FORMAT) -> Option<usize> {
+    pixel_bytes(format)
+}
+
+pub(crate) fn write_rgb_pixel(format: DXGI_FORMAT, (r, g, b): (f32, f32, f32), out: &mut [u8]) {
+    let byte = |v: f32| (v * 255.0).round() as u8;
+    match format {
+        DXGI_FORMAT_R8G8B8A8_UNORM => out.copy_from_slice(&[byte(r), byte(g), byte(b), 255]),
+        DXGI_FORMAT_B8G8R8A8_UNORM => out.copy_from_slice(&[byte(b), byte(g), byte(r), 255]),
+        DXGI_FORMAT_R10G10B10A2_UNORM => {
+            let ten = |v: f32| (v * 1023.0).round() as u32;
+            out.copy_from_slice(&(ten(r) | ten(g) << 10 | ten(b) << 20 | 3 << 30).to_le_bytes());
+        }
+        _ => {
+            for (i, v) in [r, g, b, 1.0].into_iter().enumerate() {
+                out[i * 2..i * 2 + 2].copy_from_slice(&half(v).to_le_bytes());
+            }
+        }
     }
 }
 
@@ -90,11 +151,14 @@ fn glyph(c: char) -> [u8; 7] {
         'G' => [0b01110, 0b10001, 0b10000, 0b10111, 0b10001, 0b10001, 0b01111],
         'H' => [0b10001, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
         'I' => [0b01110, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
+        'J' => [0b00111, 0b00010, 0b00010, 0b00010, 0b10010, 0b10010, 0b01100],
         'K' => [0b10001, 0b10010, 0b10100, 0b11000, 0b10100, 0b10010, 0b10001],
+        'L' => [0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b11111],
         'M' => [0b10001, 0b11011, 0b10101, 0b10101, 0b10001, 0b10001, 0b10001],
         'N' => [0b10001, 0b11001, 0b10101, 0b10011, 0b10001, 0b10001, 0b10001],
         'O' => [0b01110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110],
         'P' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10000, 0b10000, 0b10000],
+        'Q' => [0b01110, 0b10001, 0b10001, 0b10001, 0b10101, 0b10010, 0b01101],
         'R' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10100, 0b10010, 0b10001],
         'S' => [0b01111, 0b10000, 0b10000, 0b01110, 0b00001, 0b00001, 0b11110],
         'T' => [0b11111, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100],
@@ -102,8 +166,22 @@ fn glyph(c: char) -> [u8; 7] {
         'V' => [0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01010, 0b00100],
         'W' => [0b10001, 0b10001, 0b10001, 0b10101, 0b10101, 0b11011, 0b10001],
         'X' => [0b10001, 0b01010, 0b00100, 0b00100, 0b00100, 0b01010, 0b10001],
+        'Y' => [0b10001, 0b10001, 0b01010, 0b00100, 0b00100, 0b00100, 0b00100],
+        'Z' => [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b10000, 0b11111],
         '(' => [0b00010, 0b00100, 0b01000, 0b01000, 0b01000, 0b00100, 0b00010],
         ')' => [0b01000, 0b00100, 0b00010, 0b00010, 0b00010, 0b00100, 0b01000],
+        '[' => [0b01110, 0b01000, 0b01000, 0b01000, 0b01000, 0b01000, 0b01110],
+        ']' => [0b01110, 0b00010, 0b00010, 0b00010, 0b00010, 0b00010, 0b01110],
+        '<' => [0b00010, 0b00100, 0b01000, 0b10000, 0b01000, 0b00100, 0b00010],
+        '>' => [0b01000, 0b00100, 0b00010, 0b00001, 0b00010, 0b00100, 0b01000],
+        ':' => [0b00000, 0b01100, 0b01100, 0b00000, 0b01100, 0b01100, 0b00000],
+        '-' => [0b00000, 0b00000, 0b00000, 0b11111, 0b00000, 0b00000, 0b00000],
+        '+' => [0b00000, 0b00100, 0b00100, 0b11111, 0b00100, 0b00100, 0b00000],
+        '=' => [0b00000, 0b00000, 0b11111, 0b00000, 0b11111, 0b00000, 0b00000],
+        ',' => [0b00000, 0b00000, 0b00000, 0b00000, 0b00110, 0b00100, 0b01000],
+        '_' => [0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b11111],
+        '*' => [0b00000, 0b10101, 0b01110, 0b11111, 0b01110, 0b10101, 0b00000],
+        '|' => [0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100],
         _ => [0; 7],
     }
 }

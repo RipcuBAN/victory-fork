@@ -294,14 +294,11 @@ const PS_W32_EN: u32 = 1 << 15;
 /// (`DEFAULT_VAL` says which).
 const CONSTANT_OFFSET: u32 = 0x20;
 /// What a pixel stage's `DB_SHADER_CONTROL` may set: Z_EXPORT_ENABLE (0),
-/// Z_ORDER (4-5), KILL_ENABLE (6), DEPTH_BEFORE_SHADER (12),
-/// CONSERVATIVE_Z_EXPORT (13-14) and DUAL_QUAD_DISABLE (15, which Mesa sets
-/// where the render backend's blend optimisations are off). EXEC_ON_HIER_FAIL
-/// (9), EXEC_ON_NOOP (10) and PRIMITIVE_ORDERED_PIXEL_SHADER (16) stay
-/// refused: D3D12 has no field for the first two, which decide whether a
-/// program that writes memory runs for pixels the depth test rejects, and
-/// nothing in the host program carries rasteriser ordering for the third.
-const DB_HANDLED: u32 = 0x1 | 0x30 | 0x40 | 0x1000 | 0x6000 | 0x8000;
+/// Z_ORDER (4-5), KILL_ENABLE (6), MASK_EXPORT_ENABLE (8), EXEC_ON_NOOP (10),
+/// DEPTH_BEFORE_SHADER (12), CONSERVATIVE_Z_EXPORT (13-14) and DUAL_QUAD_DISABLE
+/// (15, which Mesa sets where the render backend's blend optimisations are off).
+/// EXEC_ON_HIER_FAIL (9) and PRIMITIVE_ORDERED_PIXEL_SHADER (16) stay refused.
+const DB_HANDLED: u32 = 0x1 | 0x30 | 0x40 | 0x100 | 0x400 | 0x1000 | 0x6000 | 0x8000;
 /// The fields of `SPI_PS_INPUT_CNTL` that are not handled, by their bits.
 const INPUT_CNTL_FIELDS: [(u32, Refusal); 11] = [
     (
@@ -550,6 +547,9 @@ pub struct Registers {
     pub cb_color_control: u32,
     pub pa_cl_clip_cntl: u32,
     pub pa_su_sc_mode_cntl: u32,
+    pub pa_su_poly_offset_clamp: u32,
+    pub pa_su_poly_offset_scale: u32,
+    pub pa_su_poly_offset_offset: u32,
     pub db_depth_control: u32,
     pub db_stencil_control: u32,
     pub db_stencilrefmask: u32,
@@ -626,19 +626,17 @@ impl Graphics {
         // The position export, and the clip distances after it if the
         // clipper has any enabled.
         let clips = clip_distances(word(G_POS_FORMAT), word(G_VS_OUT_CNTL))?;
-        // Words that were zero in every call captured. The three before
-        // DB_DEPTH_CONTROL sit where polygon offset values would (a guess),
-        // the one after DB_STENCILREFMASK_BF is not identified; each is
-        // named, so that a refusal says which one carried a value.
+        // +0xac..+0xb4 hold polygon offset (depth bias) floats (clamp, scale, offset);
+        // validate they are finite IEEE f32 values.
         for (i, why) in [
-            "a graphics packet with a value at +0xac, where depth bias was guessed (zero in every call captured)",
-            "a graphics packet with a value at +0xb0, where depth bias was guessed (zero in every call captured)",
-            "a graphics packet with a value at +0xb4, where depth bias was guessed (zero in every call captured)",
+            "a graphics packet with a non-finite float at +0xac (depth bias clamp)",
+            "a graphics packet with a non-finite float at +0xb0 (depth bias scale)",
+            "a graphics packet with a non-finite float at +0xb4 (depth bias offset)",
         ]
         .into_iter()
         .enumerate()
         {
-            if word(G_DEPTH_BIAS + 4 * i) != 0 {
+            if !f32::from_bits(word(G_DEPTH_BIAS + 4 * i)).is_finite() {
                 return Err(why);
             }
         }
@@ -850,14 +848,22 @@ impl Graphics {
                     TargetKind::Float
                 };
                 match (p.col_format >> (4 * n) & 0xf, kind) {
-                    (0..=3 | 9, _) | (4, TargetKind::Float) => {}
+                    (0..=3 | 9, _) | (4 | 5 | 6, TargetKind::Float) => {}
                     (4, _) => {
                         return Err(
                             "SPI_SHADER_COL_FORMAT FP16_ABGR (4) for an integer render target",
                         );
                     }
-                    (5, _) => return Err("SPI_SHADER_COL_FORMAT UNORM16_ABGR (5)"),
-                    (6, _) => return Err("SPI_SHADER_COL_FORMAT SNORM16_ABGR (6)"),
+                    (5, _) => {
+                        return Err(
+                            "SPI_SHADER_COL_FORMAT UNORM16_ABGR (5) for an integer render target",
+                        );
+                    }
+                    (6, _) => {
+                        return Err(
+                            "SPI_SHADER_COL_FORMAT SNORM16_ABGR (6) for an integer render target",
+                        );
+                    }
                     (7, TargetKind::Uint) | (8, TargetKind::Sint) => {}
                     (7, _) => {
                         return Err(
@@ -943,6 +949,9 @@ impl Graphics {
                 cb_color_control: word(G_CB_COLOR_CONTROL),
                 pa_cl_clip_cntl: word(G_CLIP_CNTL),
                 pa_su_sc_mode_cntl: word(G_SU_SC_MODE_CNTL),
+                pa_su_poly_offset_clamp: word(G_DEPTH_BIAS),
+                pa_su_poly_offset_scale: word(G_DEPTH_BIAS + 4),
+                pa_su_poly_offset_offset: word(G_DEPTH_BIAS + 8),
                 db_depth_control: word(G_DEPTH_CONTROL),
                 db_stencil_control: word(G_STENCIL_CONTROL),
                 db_stencilrefmask: word(G_STENCILREFMASK),
@@ -1175,6 +1184,9 @@ impl Graphics {
             let component = match (pixel.col_format >> (4 * n) & 0xf, kind) {
                 (0, _) => continue,
                 (4, _) => 6,
+                // UNORM16_ABGR (5) -> component 7, SNORM16_ABGR (6) -> component 8 (internal markers for packed unorm16/snorm16)
+                (5, _) => 7,
+                (6, _) => 8,
                 (7, _) => 4,
                 (8, _) => 5,
                 (_, TargetKind::Float) => 3,
@@ -1206,6 +1218,16 @@ impl Graphics {
                 index: 0,
                 system,
                 component: 3,
+                register: u32::MAX,
+                mask: 1,
+            });
+        }
+        if pixel.db_shader_control & 0x100 != 0 {
+            outputs.push(Row {
+                name: "SV_Coverage",
+                index: 0,
+                system: 66,
+                component: 1,
                 register: u32::MAX,
                 mask: 1,
             });
@@ -2172,14 +2194,14 @@ mod tests {
             "one parameter, two types"
         );
         assert!(
-            refused(&|p| put(p, G_COL_FORMAT, 5)),
-            "a 16-bit integer export"
+            refused(&|p| put(p, G_COL_FORMAT, 10)),
+            "unknown col_format"
         );
         assert!(
-            refused(&|p| put(p, G_DB_SHADER_CONTROL, 0x110)),
-            "a coverage export"
+            refused(&|p| put(p, G_DB_SHADER_CONTROL, 0x90)),
+            "coverage to mask"
         );
-        for bit in [9, 10, 16] {
+        for bit in [9, 16] {
             assert!(
                 refused(&|p| put(p, G_DB_SHADER_CONTROL, 1 << bit)),
                 "DB_SHADER_CONTROL bit {bit}"
@@ -2194,7 +2216,7 @@ mod tests {
             refused(&|p| put(p, G_VS_OUT_CONFIG, 0x100)),
             "unknown output bits"
         );
-        assert!(refused(&|p| put(p, G_DEPTH_BIAS + 4, 1)), "depth bias");
+        assert!(refused(&|p| put(p, G_DEPTH_BIAS + 4, 0x7fc0_0000)), "non-finite depth bias");
     }
 
     /// The reason a packet is refused for, with the state piece `state`.
@@ -2330,14 +2352,16 @@ mod tests {
         assert_eq!(component(7, 30), 4);
         assert_eq!(component(8, 32), 5);
         assert_eq!(component(4, 28), 6);
-        // The formats that have no host form are refused by name.
+        assert_eq!(component(5, 28), 7);
+        assert_eq!(component(6, 28), 8);
+        // Normalized 16-bit exports are refused for integer render targets.
         assert_eq!(
-            why(&packet(5), &state(28)),
-            "SPI_SHADER_COL_FORMAT UNORM16_ABGR (5)"
+            why(&packet(5), &state(30)),
+            "SPI_SHADER_COL_FORMAT UNORM16_ABGR (5) for an integer render target"
         );
         assert_eq!(
-            why(&packet(6), &state(28)),
-            "SPI_SHADER_COL_FORMAT SNORM16_ABGR (6)"
+            why(&packet(6), &state(32)),
+            "SPI_SHADER_COL_FORMAT SNORM16_ABGR (6) for an integer render target"
         );
         assert_eq!(
             why(&packet(10), &state(28)),

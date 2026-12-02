@@ -1265,16 +1265,36 @@ pub(crate) fn alias_of(this: This) -> Option<Held> {
     {
         return None;
     }
-    static WHOLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let whole =
-        *WHOLE.get_or_init(|| std::env::var_os("VICTORY_ALIAS_COPY").is_none_or(|v| v != "1"));
+    // (whole, layers, volumes): `1` neither; `layers` layers but one level
+    // each; `novolume` all but volumes.
+    static WHOLE: std::sync::OnceLock<(bool, bool, bool)> = std::sync::OnceLock::new();
+    let (whole, layers, volumes) = *WHOLE.get_or_init(|| match std::env::var("VICTORY_ALIAS_COPY").as_deref() {
+        Ok("1") => (false, false, false),
+        Ok("layers") => (false, true, true),
+        Ok("novolume") => (true, true, false),
+        _ => (true, true, true),
+    });
+    // `VICTORY_ALIAS_SKIP=<w>x<h>x<depth or layers>,...`: sizes never copied.
+    static SKIP: std::sync::OnceLock<Vec<(u64, u32, u16)>> = std::sync::OnceLock::new();
+    let skip = SKIP.get_or_init(|| {
+        std::env::var("VICTORY_ALIAS_SKIP")
+            .unwrap_or_default()
+            .split(',')
+            .filter_map(|s| {
+                let mut p = s.trim().split('x').map(|n| n.parse::<u64>().ok());
+                Some((p.next()??, p.next()?? as u32, p.next()?? as u16))
+            })
+            .collect()
+    });
     let r = resource(this);
     // A level count of 0 asks for a full chain: not counted here.
     let one = |d: &ResourceDesc| {
-        d.dimension != BUFFER
+        !skip.contains(&(d.width, d.height, d.depth_or_array_size))
+            && d.dimension != BUFFER
             && d.mip_levels >= 1
             && d.depth_or_array_size >= 1
-            && (whole || (d.mip_levels == 1 && d.depth_or_array_size == 1))
+            && (volumes || d.dimension != TEXTURE_3D)
+            && (whole || (d.mip_levels == 1 && (layers || d.depth_or_array_size == 1)))
             && d.sample_count <= 1
     };
     if !r.host.placed.load(Relaxed) || !fills(&r.desc) || !one(&r.desc) {

@@ -666,11 +666,9 @@ fn state_of(g: &Graphics) -> Result<GraphicsState, Refusal> {
     s.blend.IndependentBlendEnable = (!same).into();
 
     // PA_SU_SC_MODE_CNTL: cull front (bit 0), cull back (1), FACE (2);
-    // every other bit as in all calls seen (filled polygons, no offset in
-    // use: the three dwords of the offset were zero, or the packet was
-    // refused).
+    // bits 3 and 4 enable front/back polygon offset (depth bias).
     let raster = r.pa_su_sc_mode_cntl;
-    if raster & !7 != 0x0020_1a40 {
+    if raster & !0x1f != 0x0020_1a40 {
         return Err(unknown(
             "a polygon mode that is not handled",
             "PA_SU_SC_MODE_CNTL",
@@ -690,6 +688,14 @@ fn state_of(g: &Graphics) -> Result<GraphicsState, Refusal> {
         }
     };
     s.rasterizer.FrontCounterClockwise = (raster & 4 == 0).into();
+    if raster & 0x18 != 0 {
+        let clamp = f32::from_bits(r.pa_su_poly_offset_clamp);
+        let scale_over_16 = f32::from_bits(r.pa_su_poly_offset_scale);
+        let offset = f32::from_bits(r.pa_su_poly_offset_offset);
+        s.rasterizer.DepthBiasClamp = clamp;
+        s.rasterizer.SlopeScaledDepthBias = scale_over_16 / 16.0;
+        s.rasterizer.DepthBias = offset.round().clamp(i32::MIN as f32, i32::MAX as f32) as i32;
+    }
     // PA_CL_CLIP_CNTL: the D3D clip space, with or without the depth clip
     // (near and far together).
     s.rasterizer.DepthClipEnable = match r.pa_cl_clip_cntl {
@@ -1028,7 +1034,7 @@ mod tests {
         assert!(refused(&d), "no vertex stage");
         d.vertex_code = pair(&code);
         for (at, value) in [
-            (0xa0, 0x0020_1a48),
+            (0xa0, 0x0020_1a60),
             (0xb8, 0x3e),
             (0x9c, 0x0408_0000),
             (0x7c, 0x00aa_0010),
